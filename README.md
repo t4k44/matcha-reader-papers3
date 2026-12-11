@@ -1,5 +1,7 @@
 # Matcha Reader, a Japanese & Chinese reading fork of CrossPoint
 
+> **About this fork:** This fork adds M5Paper S3 support (`papers3` build envs, board tag, CI/release entries, and light-sleep touch wake) on top of Matcha Reader. It was submitted upstream as [eszter007/matcha-reader#986](https://github.com/eszter007/matcha-reader/pull/986), which was closed with a request to put the code upstream in CrossPoint instead; this fork is kept as-is for anyone who wants to build Matcha for the PaperS3 or port the changes. Verified on a real M5Paper S3: Japanese menu/EPUB display, touch navigation, and auto-sleep → tap-to-wake back to the same page, on battery and while charging. Battery percentage accuracy and sleep current draw are not yet validated.
+
 Matcha Reader is a fork of [CrossPoint](https://github.com/crosspoint-reader/crosspoint-reader) e-reader firmware designed for reading books and manga in the languages you’re learning or simply love to read. It focuses on **Japanese** and **Chinese** (Simplified and Traditional, for both Mandarin and Cantonese), while offering readers of French, English, and other languages the same tools for dictionary lookups, sentence mining, and translation.
 
 It includes everything in upstream CrossPoint. You can try it in the [simulator](https://github.com/eszter007/crosspoint-simulator-ios) first, on a desktop or an iPhone, with no device.
