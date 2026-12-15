@@ -23,9 +23,9 @@
 #include "../../../../src/fontIds.h"
 #include "../../../../src/util/InflectionRules.h"
 #include "Epub.h"
-#include "Epub/AsciiTextTransform.h"
 #include "Epub/Page.h"
 #include "Epub/ReaderFontScale.h"
+#include "Epub/TextTransform.h"
 #include "Epub/VisibleTextUtils.h"
 #include "Epub/converters/ImageDecoderFactory.h"
 #include "Epub/converters/ImageDimsProbe.h"
@@ -96,19 +96,6 @@ const char* emphasisMarkUtf8(const CssTextEmphasis e) {
   }
 }
 
-// In-place uppercase for the small-caps approximation: ASCII a-z plus the
-// two-byte Latin-1 range (à..þ -> À..Þ, skipping ÷ and ß). We cannot render
-// true small capitals (no per-word font size), so full caps conveys the style.
-void smallCapsTransform(char* s) {
-  for (unsigned char* p = reinterpret_cast<unsigned char*>(s); *p; p++) {
-    if (*p >= 'a' && *p <= 'z') {
-      *p -= 0x20;
-    } else if (*p == 0xC3 && p[1] >= 0xA0 && p[1] <= 0xBE && p[1] != 0xB7) {
-      p[1] -= 0x20;
-      p++;
-    }
-  }
-}
 constexpr const char* BOLD_TAGS[] = {"b", "strong"};
 constexpr const char* ITALIC_TAGS[] = {"i", "em"};
 constexpr const char* UNDERLINE_TAGS[] = {"u", "ins"};
@@ -238,6 +225,13 @@ void ChapterHtmlSlimParser::applyTextTransformToEntry(StyleStackEntry& entry, co
   }
 }
 
+void ChapterHtmlSlimParser::applyFontVariantToEntry(StyleStackEntry& entry, const CssStyle& css) {
+  if (css.hasFontVariant()) {
+    entry.hasSmallCaps = true;
+    entry.smallCaps = css.fontVariant == CssFontVariant::SmallCaps;
+  }
+}
+
 void ChapterHtmlSlimParser::applyVerticalAlignToEntry(StyleStackEntry& entry, const CssStyle& css) {
   if (!css.hasVerticalAlign()) return;
   if (css.verticalAlign == CssVerticalAlign::Super) {
@@ -292,6 +286,7 @@ void ChapterHtmlSlimParser::pushDecorationStyleEntry(const CssTextDecoration def
   }
   applyDirectionToEntry(entry, cssStyle);
   applyTextTransformToEntry(entry, cssStyle);
+  applyFontVariantToEntry(entry, cssStyle);
   inlineStyleStack.push_back(entry);
   updateEffectiveInlineStyle();
 }
@@ -533,14 +528,13 @@ void ChapterHtmlSlimParser::flushPartWordBuffer() {
     fontStyle = static_cast<EpdFontFamily::Style>(fontStyle | EpdFontFamily::SUP);
   } else if (effectiveSub) {
     fontStyle = static_cast<EpdFontFamily::Style>(fontStyle | EpdFontFamily::SUB);
+  } else if (effectiveSmallCaps) {
+    fontStyle = static_cast<EpdFontFamily::Style>(fontStyle | EpdFontFamily::SMALL_CAPS);
   }
 
   // flush the buffer
   partWordBuffer[partWordBufferIndex] = '\0';
-  applyAsciiTextTransform(partWordBuffer, effectiveTextTransform, !nextWordContinues);
-  if (effectiveSmallCaps) {
-    smallCapsTransform(partWordBuffer);
-  }
+  partWordBufferIndex = applyTextTransform(partWordBuffer, effectiveTextTransform, !nextWordContinues);
   // Per-word font from an inline font-size. Sup/sub already draw at 50% scale, so a size on
   // the same run would shrink twice -- the vertical shift wins. An override equal to the
   // line's own font is stored as 0 to keep the block on the no-override fast path.
@@ -2499,6 +2493,7 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
       }
       applyDirectionToEntry(entry, cssStyle);
       applyTextTransformToEntry(entry, cssStyle);
+      applyFontVariantToEntry(entry, cssStyle);
       self->inlineStyleStack.push_back(entry);
       self->updateEffectiveInlineStyle();
 
@@ -2731,6 +2726,7 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
     applyTextDecorationToEntry(entry, cssStyle);
     applyDirectionToEntry(entry, cssStyle);
     applyTextTransformToEntry(entry, cssStyle);
+    applyFontVariantToEntry(entry, cssStyle);
     self->inlineStyleStack.push_back(entry);
     self->updateEffectiveInlineStyle();
   } else if (matches(name, ITALIC_TAGS, std::size(ITALIC_TAGS))) {
@@ -2752,6 +2748,7 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
     applyTextDecorationToEntry(entry, cssStyle);
     applyDirectionToEntry(entry, cssStyle);
     applyTextTransformToEntry(entry, cssStyle);
+    applyFontVariantToEntry(entry, cssStyle);
     self->inlineStyleStack.push_back(entry);
     self->updateEffectiveInlineStyle();
   } else if (strcmp(name, "sup") == 0 || strcmp(name, "sub") == 0) {
@@ -2781,6 +2778,7 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
     applyTextDecorationToEntry(entry, cssStyle);
     applyDirectionToEntry(entry, cssStyle);
     applyTextTransformToEntry(entry, cssStyle);
+    applyFontVariantToEntry(entry, cssStyle);
     self->inlineStyleStack.push_back(entry);
     self->updateEffectiveInlineStyle();
   } else if (strcmp(name, "span") == 0 || !isHeaderOrBlock(name)) {
@@ -2823,10 +2821,7 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
         entry.hasEmphasis = true;
         entry.emphasis = cssStyle.textEmphasis;
       }
-      if (cssStyle.hasFontVariant()) {
-        entry.hasSmallCaps = true;
-        entry.smallCaps = cssStyle.fontVariant == CssFontVariant::SmallCaps;
-      }
+      applyFontVariantToEntry(entry, cssStyle);
       if (cssStyle.hasFontSize() && cssFontSizeScale(cssStyle) > 0.0f) {
         entry.hasFontId = true;
         // em and % compound through the nearest sized inline ancestor (0.8em inside 0.8em is
@@ -2949,32 +2944,21 @@ void XMLCALL ChapterHtmlSlimParser::characterData(void* userData, const XML_Char
     self->wordsExtractedInBlock = 0;
   }
 
-  // Collect footnote link display text (for the number label)
-  // Skip whitespace and brackets to normalize noterefs like "[1]" → "1"
+  // Collect footnote link display text (for the number label). The text can arrive in several
+  // pieces ("Chapter " then "II"), so whitespace runs fold to one space here and the ends are
+  // trimmed when the link closes: "[ 12 ]" -> "12", "Chapter II" stays "Chapter II".
   if (self->insideFootnoteLink) {
-    int start = 0;
-    int end = len - 1;
-
-    // Example input and output texts:
-    // "     [  12  ]   " => "12"
-    // "   turn to 256  " => "turn to 256"
-
-    // Ignore leading whitespaces and left square brackets
-    while (start < len && (isWhitespace(s[start]) || (s[start] == '['))) {
-      ++start;
+    auto& linkTextLen = self->currentFootnoteLinkTextLen;
+    char* const linkText = self->currentFootnote.number;
+    for (int i = 0; i < len && linkTextLen < sizeof(self->currentFootnote.number) - 1; ++i) {
+      const char c = s[i];
+      if (isWhitespace(c)) {
+        if (linkTextLen > 0 && linkText[linkTextLen - 1] != ' ') linkText[linkTextLen++] = ' ';
+      } else if (!(c == '[' && linkTextLen == 0)) {
+        linkText[linkTextLen++] = c;
+      }
     }
-
-    // Ignore trailing whitespaces and right square brackets
-    while (end >= start && (isWhitespace(s[end]) || (s[end] == ']'))) {
-      --end;
-    }
-
-    // Extract footnote link text
-    for (int i = start; (self->currentFootnoteLinkTextLen < sizeof(self->currentFootnote.number) - 1) && (i <= end);
-         ++i) {
-      self->currentFootnote.number[self->currentFootnoteLinkTextLen++] = s[i];
-    }
-    self->currentFootnote.number[self->currentFootnoteLinkTextLen] = '\0';
+    linkText[linkTextLen] = '\0';
   }
 
   uint32_t nextCodepointOffset = callbackVisibleOffset;
@@ -3318,6 +3302,12 @@ void XMLCALL ChapterHtmlSlimParser::endElement(void* userData, const XML_Char* n
 
   // Closing a footnote link — create entry from collected text and href
   if (self->insideFootnoteLink && self->depth == self->footnoteLinkDepth) {
+    {
+      auto& linkTextLen = self->currentFootnoteLinkTextLen;
+      char* const linkText = self->currentFootnote.number;
+      while (linkTextLen > 0 && (linkText[linkTextLen - 1] == ' ' || linkText[linkTextLen - 1] == ']')) --linkTextLen;
+      linkText[linkTextLen] = '\0';
+    }
     if (self->currentFootnote.number[0] != '\0' && !self->currentFootnote.href.empty()) {
       FootnoteEntry entry;
       strncpy(entry.number, self->currentFootnote.number, sizeof(entry.number) - 1);

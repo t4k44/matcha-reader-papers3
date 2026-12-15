@@ -1,5 +1,6 @@
 #include "EndOfBookOptions.h"
 
+#include <BoardConfig.h>
 #include <Epub.h>
 #include <FsHelpers.h>
 #include <GfxRenderer.h>
@@ -120,6 +121,15 @@ bool inShape(const Shape shape, const int w, const int h, const int x, const int
   return true;
 }
 
+// True where the shape holds every pixel within 1 of (x, y): the 3x3 samples around a turned
+// pixel's source then need no shape test. Top and stub edges dip at most TEAR (tearAt).
+bool inShapeCore(const Shape shape, const int w, const int h, const int x, const int y) {
+  if (x < 1 || x > w - 2) return false;
+  if (shape == Shape::Top) return y >= CORNER + 1 && y <= h - 2 - TEAR;
+  if (shape == Shape::Stub) return y >= TEAR + 1 && y <= h - 2 - CORNER;
+  return false;
+}
+
 // Paper whose neighbourhood leaves the shape: the piece's outline.
 bool onBorder(const Shape shape, const int w, const int h, const int x, const int y) {
   if (!inShape(shape, w, h, x, y)) return false;
@@ -224,19 +234,27 @@ void writeTilted(const GfxRenderer& renderer, const Capture& piece, const Shape 
       const int ux = u >> 16;
       const int uy = v >> 16;
       if (ux < -1 || uy < -1 || ux > w || uy > h) continue;
-      int paper = 0;
-      int ink = 0;
-      for (int k = 0; k < 9; k++) {
-        const int sx = (u + du[k]) >> 16;
-        const int sy = (v + dv[k]) >> 16;
-        if (!inShape(shape, w, h, sx, sy)) continue;
-        paper++;
-        if (piece.at(sx, sy)) ink++;
-      }
-      if (paper < 5) continue;
+      // The photo lies inside the shape with a 1 px margin, so all nine samples would be paper.
       if (ux >= photo.x && ux < photo.x + photo.width && uy >= photo.y && uy < photo.y + photo.height) {
         renderer.drawPixel(cx + dx, cy + dy, piece.at(ux, uy));
         continue;
+      }
+      int paper = 0;
+      int ink = 0;
+      if (inShapeCore(shape, w, h, ux, uy)) {
+        paper = 9;
+        for (int k = 0; k < 9; k++) {
+          if (piece.at((u + du[k]) >> 16, (v + dv[k]) >> 16)) ink++;
+        }
+      } else {
+        for (int k = 0; k < 9; k++) {
+          const int sx = (u + du[k]) >> 16;
+          const int sy = (v + dv[k]) >> 16;
+          if (!inShape(shape, w, h, sx, sy)) continue;
+          paper++;
+          if (piece.at(sx, sy)) ink++;
+        }
+        if (paper < 5) continue;
       }
       renderer.drawPixel(cx + dx, cy + dy, ink * 3 >= paper);
     }
@@ -592,7 +610,8 @@ void EndOfBookOptions::drawStub(const int x, const int y, const int w, const int
   const int ruleY = valueY + valueH + renderer.getLineHeight(SMALL_FONT_ID) + 10;
   renderer.drawLine(x + pad, ruleY, x + w - pad, ruleY, true);
   char line[64];
-  snprintf(line, sizeof(line), "%lu %s", static_cast<unsigned long>(summary.sentences), tr(STR_STAT_SENTENCES_SAVED));
+  I18N.formatCount(line, sizeof(line), StrId::STR_EOB_SENTENCES_SAVED,
+                   static_cast<int>(std::min<unsigned long>(summary.sentences, INT32_MAX)));
   renderer.drawText(UI_10_FONT_ID, x + pad, ruleY + 8, line, true);
 }
 
@@ -702,15 +721,17 @@ void EndOfBookOptions::drawTicket(const Rect& safe, const int bottom) const {
 void EndOfBookOptions::drawButtons(const int x, const int y, const int w, const int h, const int selected) const {
   constexpr int RADIUS = 10;
   constexpr int ICON = 32;
-  // A touch board fills no button until one is pressed (see buttonCursorShown).
+  // A touch board marks the cursor with a thick outline, so the button never turns black.
   const bool cursorShown = MappedInputManager::buttonCursorShown();
-  const bool homeSelected = cursorShown && isHomeIndex(selected);
+  const bool outlineCursor = BoardConfig::hasTouch();
+  const bool homeSelected = cursorShown && !outlineCursor && isHomeIndex(selected);
+  const int homeBorder = cursorShown && outlineCursor && isHomeIndex(selected) ? 5 : 2;
   const int homeW = nextName.empty() ? w : h;  // a square beside Continue
   homeRect = {x, y, homeW, h};
   if (homeSelected) {
     renderer.fillRoundedRect(x, y, homeW, h, RADIUS, Color::Black);
   } else {
-    renderer.drawRoundedRect(x, y, homeW, h, 2, RADIUS, true);
+    renderer.drawRoundedRect(x, y, homeW, h, homeBorder, RADIUS, true);
   }
   int iconX = x + (homeW - ICON) / 2;
   if (nextName.empty()) {
@@ -733,11 +754,12 @@ void EndOfBookOptions::drawButtons(const int x, const int y, const int w, const 
   const int cx = x + homeW + 12;
   const int cw = w - homeW - 12;
   continueRect = {cx, y, cw, h};
-  const bool sel = cursorShown && !isHomeIndex(selected);
+  const bool continueCursor = cursorShown && !isHomeIndex(selected);
+  const bool sel = continueCursor && !outlineCursor;
   if (sel) {
     renderer.fillRoundedRect(cx, y, cw, h, RADIUS, Color::Black);
   } else {
-    renderer.drawRoundedRect(cx, y, cw, h, 2, RADIUS, true);
+    renderer.drawRoundedRect(cx, y, cw, h, continueCursor ? 5 : 2, RADIUS, true);
   }
   int textX = cx + 16;
   if (!nextCoverTemplate.empty()) {

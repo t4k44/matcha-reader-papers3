@@ -1,6 +1,7 @@
 # File Formats
 
-These formats describe the SD-card cache files under `/.crosspoint/epub_<hash>/`.
+These formats describe the SD-card cache files under
+`/.crosspoint/epub_<hash>_<size>_<mtime>/`.
 All POD fields are written in the ESP32 little-endian representation used by
 `Serialization.h`; strings are length-prefixed UTF-8.
 
@@ -117,7 +118,58 @@ scan the whole rules cache again. It is deleted whenever `css_rules.cache` is wr
 Only a complete scan is written. A read error or a heap-short stylesheet filter writes nothing, and a
 failed write removes the file.
 
+## `pageglyphs.bin`
+
+PSRAM boards only. Lives in the book's cache directory and holds the TTF glyph bitmaps of the page the
+book was closed on (`PageGlyphSnapshot`). Reopening the book loads them into the font caches, so the
+first page draws without FreeType. It is rewritten on every close. At most 128 KB.
+
+### Version 1
+
+All values little-endian.
+
+- `u32` magic `PGS1`, `u16` version (1), `u16` section count
+- One section per font:
+  - `i32` font ID, `u32` font content key (`TtfEpdFont::contentKey()`), `u32` size in 26.6 pixels,
+    `u8` 1 for 2-bit glyphs, `u16` record count
+  - Per record: `u8` style, `u32` codepoint, `u16` advanceX, `u8` width, `u8` height, `i16` left,
+    `i16` top, `u16` bitmap length, then the bitmap packed as the glyph cache stores it
+
+A section whose font is not loaded, or whose content key, size or bit depth differs, is skipped. Bump the
+version when glyph rasterization or packing in `TtfEpdFont` changes.
+
 ## `section.bin`
+
+### Version 126 (fork numbering)
+
+Binary layout unchanged. A footnote label whose text arrived in several pieces lost the spaces
+between them ("ChapterII"), so cached labels are rebuilt.
+
+### Version 125 (fork numbering)
+
+Binary layout unchanged. With an SD card font, the capitals that small caps draws are now in the
+layout's advance table, so small-caps words laid out at version 124 had widths that were too small.
+
+### Version 124 (fork numbering)
+
+Binary layout unchanged. Words in `font-variant: small-caps` keep their letters, and their style
+has SUP and SUB set together (`EpdFontFamily::SMALL_CAPS`). Lowercase letters draw as capitals at
+3/4 size, so cached words are rebuilt.
+
+### Version 123 (fork numbering)
+
+Binary layout unchanged. Joiners, variation selectors and soft hyphens draw nothing and take no width,
+and a CJK line no longer breaks before them, so cached lines are rebuilt.
+
+### Version 122 (fork numbering)
+
+Binary layout unchanged. CSS `text-transform` now changes the case of Latin, Greek and Cyrillic
+letters, not only ASCII, so cached words are rebuilt.
+
+### Version 121 (fork numbering)
+
+Binary layout unchanged. Upstream merge (their v79): closing punctuation after an explicit hyphen
+or em dash stays attached to it, so cached line breaks are rebuilt.
 
 ### Version 119 (fork numbering)
 
@@ -796,7 +848,7 @@ Per-book furigana glossary: unique `(base text, ruby reading)` pairs harvested f
 lookup consults it so "In this book: <reading>" can be shown for later, bare-kanji
 occurrences of a word whose reading the book annotated only on first appearance.
 
-Location: `.crosspoint/epub_<hash>/ruby.bin`. Unlike section caches the pairs depend
+Location: `.crosspoint/epub_<hash>_<size>_<mtime>/ruby.bin`. Unlike section caches the pairs depend
 only on book content — never on font, margins, or viewport — so the file survives
 relayouts and is only removed with the book's cache directory.
 
@@ -1092,6 +1144,20 @@ Book moves rename the store and its `.deleted` journal (plus recovery sidecars)
 together. The stored source path is informational and is refreshed on the next
 save; the current file path selects the store. Local book deletion cleans up all
 of these sidecars but preserves the independent `My Clippings.txt` export.
+
+## Held reading sessions (`stats_pending.bin`, in the system folder)
+
+Reading sessions recorded while the clock is only an estimate: a board without an RTC after a power
+loss, before the first SNTP sync. Each record:
+
+* `'S'`, then `int64` estimate period (the epoch the estimate started at), `int64` epoch of the session
+  on the estimated clock, `uint16` minutes
+* `uint8` language length and bytes (at most 15), `uint16` book path length and bytes (at most 512)
+
+At boot and before a stats upload the sessions are written to the stats journal and the book's day
+list: shifted by the correction the sync measured (NVS `cptime/estd` for period `cptime/estp`), as
+they are when their period can no longer be measured, or after 14 days. The file is removed when
+nothing is left.
 
 ## chars.bin
 

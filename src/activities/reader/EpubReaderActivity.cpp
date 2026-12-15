@@ -30,6 +30,7 @@
 #include <Serialization.h>
 #include <TrustedTime.h>
 #include <Utf8.h>
+#include <VectorFontSupport.h>
 #include <WiFi.h>
 #include <esp_system.h>
 #include <freertos/FreeRTOS.h>
@@ -66,6 +67,7 @@
 #include "MappedInputManager.h"
 #include "ProgressMapper.h"
 #include "QrDisplayActivity.h"
+#include "QueuedTurns.h"
 #include "ReaderActivity.h"
 #include "ReaderFontSizes.h"
 #include "ReaderLineSpacing.h"
@@ -93,6 +95,10 @@
 #include "util/BookInsights.h"
 #include "util/BookProgress.h"
 #include "util/BookmarkUtil.h"
+#include "util/PageGlyphSnapshot.h"
+#if CROSSPOINT_VECTOR_FONTS
+#include <TtfEpdFont.h>
+#endif
 #include "util/DictionaryRegistry.h"
 #include "util/GeminiConfig.h"
 #include "util/HyphenationPacks.h"
@@ -317,8 +323,9 @@ void moveFinishedBookToReadFolder(const std::string& srcPath, const std::string&
     return;
   }
 
-  // Cache dir is keyed by hash of the epub path (see Epub ctor), so it must be re-keyed.
-  const std::string newCachePath = bookCachePath(dstPath);
+  // The cache folder name includes the path hash, so it must be re-keyed.
+  // A rename target: no old-style folder at dstPath may be moved onto this name first.
+  const std::string newCachePath = bookCachePath(dstPath, dstPath);
   bool cacheMoved = false;
   if (!oldCachePath.empty() && Storage.exists(oldCachePath.c_str())) {
     cacheMoved = Storage.rename(oldCachePath.c_str(), newCachePath.c_str());
@@ -662,6 +669,7 @@ void EpubReaderActivity::onReaderEnter() {
   sniffLanguageIfNeeded();
   applyLanguageState();
   applyBookTextProfile();
+  restorePageGlyphSnapshot();
 
   loadLinkStack();
   loadJumpOrigin();
@@ -684,6 +692,27 @@ int EpubReaderActivity::bookPercentFor(const ChapterPosition& position) const {
   // building, so the fraction is clamped before the cast.
   const float fraction = epub->calculateProgress(currentSpineIndex, position.chapterFraction());
   return static_cast<int>(std::clamp(fraction, 0.0f, 1.0f) * 100.0f + 0.5f);
+}
+
+int EpubReaderActivity::bookPercentForPage(const int spineIndex, const int page, const int pageCount) const {
+  if (bookPagesTotal <= 0 || pageCount <= 0 || spineIndex < 0 ||
+      spineIndex >= static_cast<int>(spinePagesEffective.size())) {
+    return -1;
+  }
+  int before = 0;
+  for (int i = 0; i < spineIndex; i++) before += spinePagesEffective[i];
+  // Counted like chapterPageInfo(): the page on screen is included. A bookmark saved under another
+  // layout is scaled to the chapter's current page count.
+  const int pageNumber = std::clamp(page + 1, 1, pageCount);
+  const float inChapter = static_cast<float>(pageNumber) * spinePagesEffective[spineIndex] / pageCount;
+  const float percent = 100.0f * (before + inChapter) / static_cast<float>(bookPagesTotal);
+  return std::clamp(static_cast<int>(percent + 0.5f), 0, 100);
+}
+
+int EpubReaderActivity::bookmarkPercent(const void* ctx, const BookmarkEntry& bookmark) {
+  const auto* self = static_cast<const EpubReaderActivity*>(ctx);
+  return self->bookPercentForPage(bookmark.computedSpineIndex, bookmark.computedChapterProgress,
+                                  bookmark.computedChapterPageCount);
 }
 
 // Counts one uncounted spine file while the page sits idle, so the status bar's book total becomes
@@ -760,6 +789,7 @@ void EpubReaderActivity::stepCharScan() {
 
 void EpubReaderActivity::onReaderExit() {
   if (epub) storedChars.save(*epub);
+  savePageGlyphSnapshot();
   bookFonts.unload(renderer);
   saveTextSettingsIfDirty();  // a Text/Page change made with a panel still open
   // The extractor holds a raw pointer to this activity's epub; drop it before
@@ -837,26 +867,27 @@ bool EpubReaderActivity::makeRoomForChapterBuild() {
   return false;
 }
 
+bool EpubReaderActivity::buildHeapBelowFloors() {
+  // The heap the build's malloc and new draw from. With PSRAM, small requests fall back to it once
+  // internal RAM runs out, so internal RAM alone paused builds for good (OnePage).
+  const auto heap = HalMemory::getDefaultHeap();
+  return heap.freeBytes < BACKGROUND_BUILD_MIN_FREE_HEAP || heap.largestBlockBytes < BACKGROUND_BUILD_MIN_MAX_ALLOC;
+}
+
 bool EpubReaderActivity::buildTickHeapGate() {
   if (buildHeapPauseGeneration_ != buildGeneration_) {
     buildHeapPauseGeneration_ = buildGeneration_;
     buildHeapPausedSinceMs_ = 0;
     buildHeapPauseReleased_ = false;
   }
-  // The heap the build's malloc and new draw from. With PSRAM, small requests fall back to it once
-  // internal RAM runs out, so internal RAM alone paused builds for good (OnePage).
-  const auto belowFloors = [] {
-    const auto heap = HalMemory::getDefaultHeap();
-    return heap.freeBytes < BACKGROUND_BUILD_MIN_FREE_HEAP || heap.largestBlockBytes < BACKGROUND_BUILD_MIN_MAX_ALLOC;
-  };
   // Below the floors: the tick is deferrable, so wait -- page-turn transients free up between
   // turns. Once per pause, trade the reloadable caches first. Track the paused state so
   // skipLoopDelay() stops pinning the CPU at full speed while no build work happens.
-  if (belowFloors() && !buildHeapPauseReleased_) {
+  if (buildHeapBelowFloors() && !buildHeapPauseReleased_) {
     releaseRenderFontMemory();
     buildHeapPauseReleased_ = true;
   }
-  buildHeapPaused = belowFloors();
+  buildHeapPaused = buildHeapBelowFloors();
   if (!buildHeapPaused) {
     buildHeapPausedSinceMs_ = 0;
     buildHeapPauseReleased_ = false;
@@ -888,6 +919,11 @@ bool EpubReaderActivity::suspendSectionBuild() {
   return false;
 }
 
+size_t EpubReaderActivity::currentSpineBytes() const {
+  return epub->getCumulativeSpineItemSize(currentSpineIndex) -
+         (currentSpineIndex > 0 ? epub->getCumulativeSpineItemSize(currentSpineIndex - 1) : 0);
+}
+
 void EpubReaderActivity::releaseReloadableMemory() {
   if (auto* fcm = renderer.getFontCacheManager()) fcm->releaseAllFontMemory();
   // The release emptied the mini-font cache, so no page is warm any more. A stale claim makes the
@@ -902,6 +938,7 @@ void EpubReaderActivity::showBuildPopup() {
   // If it fires while the loan is active (e.g. the parser's size-based call during
   // startBuild), pending stays set and the deadline check retries after the loan.
   if (!buildPopupPending || !renderer.hasFrameBuffer()) return;
+  LOG_DBG("ERS", "Indexing popup for chapter %d", currentSpineIndex);
   GUI.drawPopup(renderer, tr(STR_INDEXING));
   // HALF-clear the popup when the page replaces it, else "INDEXING" ghosts.
   pagesUntilFullRefresh = 1;
@@ -1274,6 +1311,9 @@ void EpubReaderActivity::readerLoop() {
       const unsigned long debounceMs = maxLookahead > 1 ? 0UL : 400UL;
       const int step = idlePrewarmOffset + 1;
       const int targetPage = idlePrewarmBackward ? section->currentPage - step : section->currentPage + step;
+      // A non-accumulating scope clears the cache, which would discard the post-render warm of the
+      // target page (prewarmedHPage_) and leave the next turn drawing every glyph cold.
+      if (maxLookahead == 1 && targetPage == prewarmedHPage_) idlePrewarmOffset = maxLookahead;
       if (idlePrewarmOffset < maxLookahead && millis() - lastRenderCompleteMs > debounceMs && !inputWaiting()) {
         const auto p = targetPage >= 0 && targetPage < static_cast<int>(section->pageCount)
                            ? section->loadPage(targetPage)
@@ -1313,7 +1353,8 @@ void EpubReaderActivity::readerLoop() {
     RenderLock lock{RenderLock::Try{}};
     if (lock.held() && section && !section->isBuilding() && section->isPartial() && buildViewportWidth > 0 &&
         !partialRebuildStartFailed && !bleturner::holdsHeap() && overlay == Overlay::None &&
-        section->currentPage + PARTIAL_REBUILD_START_MARGIN >= static_cast<int>(section->pageCount)) {
+        section->currentPage + partialRebuildStartMargin(section->pageCount) >= static_cast<int>(section->pageCount) &&
+        !buildHeapBelowFloors()) {
       // Reuse the last render's viewport so the extension paginates identically to the partial.
       const ReaderRenderSpec buildSpec = readerSpec(buildViewportWidth, buildViewportHeight);
       // Starting can inflate the chapter in the lent framebuffer; redraw the page it whitened.
@@ -1401,8 +1442,13 @@ void EpubReaderActivity::readerLoop() {
                 ESP.getMaxAllocHeap());
         suspendSectionBuild();
         // Not a failure: the partial serves its pages and crossing its watermark extends it in
-        // render(). Only the lazy background restart, which would stall the same way, stays off.
-        partialRebuildStartFailed = true;
+        // render(). The lazy background restart waits until the heap recovers, a bounded number
+        // of times, so a build that keeps stalling stops retrying.
+        if (stallRestartsLeft > 0) {
+          stallRestartsLeft--;
+        } else {
+          partialRebuildStartFailed = true;
+        }
         // Redraw with the heap back: a picture the page deferred is decoded by the warm that
         // follows a render, and nothing else would render until the next key press.
         requestUpdate();
@@ -1772,11 +1818,37 @@ void EpubReaderActivity::readerLoop() {
       return;
     }
     const bool forward = pendingManualTurn > 0;
+    int queued = forward ? pendingManualTurn : -pendingManualTurn;
     pendingManualTurn = 0;
-    const bool succeeded = pageTurn(forward);
+    // Presses queued while the panel was busy collapse into one refresh: the lock keeps the render
+    // task off until the last turn, and pageTurn() takes it nested. A run stops at a chapter edge;
+    // the rest of it is dropped. In a chapter still being laid out, turns past its first unbuilt
+    // page wait for the render that builds it.
+    // A vertical build holds the lock for its whole run, so a turn it serves takes one press.
+    bool succeeded = false;
+    if (buildServingTurns) {
+      succeeded = pageTurn(forward);
+    } else {
+      RenderLock lock(*this);
+      int held = 0;
+      if (forward && section) {
+        const auto turns = splitQueuedForwardTurns(queued, section->isBuilding(), section->currentPage,
+                                                   static_cast<int>(section->pageCount));
+        queued = turns.now;
+        held = turns.held;
+      }
+      const int startSpine = currentSpineIndex;
+      while (queued > 0 && pageTurn(forward)) {
+        succeeded = true;
+        --queued;
+        if (currentSpineIndex != startSpine) break;
+      }
+      if (succeeded && queued == 0 && currentSpineIndex == startSpine) pendingManualTurn = static_cast<int8_t>(held);
+    }
     notePageTurn(forward, succeeded);
     if (succeeded && pendingManualTurnTouch) haptic_feedback::touchAction();
-    pendingManualTurnTouch = false;
+    // Held turns keep the flag, so their replay buzzes too.
+    if (pendingManualTurn == 0) pendingManualTurnTouch = false;
     return;
   }
 
@@ -1866,10 +1938,10 @@ void EpubReaderActivity::readerLoop() {
   // lastPageTurnTime gap bridges that startup latency; after it, peek() takes
   // over for the rest of the (variable-length) render. The press is latched, not
   // dropped: the consume block above runs it on the first idle tick, so one
-  // eager tap during a slow render still turns the page. Latching (assign, not
-  // increment) means mashing collapses to a single queued turn.
+  // eager tap during a slow render still turns the page. Up to four presses
+  // either way are counted and applied together.
   if (turnGuardActive) {
-    pendingManualTurn = prevTriggered ? -1 : 1;
+    pendingManualTurn = queueTurn(pendingManualTurn, !prevTriggered);
     pendingManualTurnTouch = touch.prev || touch.next;
     return;
   }
@@ -2583,8 +2655,10 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction 
       break;
     }
     case EpubReaderMenuActivity::MenuAction::BOOKMARKS: {
+      updateChapterPageSpan(lastViewportWidth, lastViewportHeight);
       startActivityForResult(std::make_unique<EpubReaderBookmarksActivity>(renderer, mappedInput, epub, epub->getPath(),
-                                                                           /*scrubOnEnter=*/shownPageHasImages_),
+                                                                           /*scrubOnEnter=*/shownPageHasImages_,
+                                                                           BookmarkPercentFn{this, &bookmarkPercent}),
                              progressChangeResultHandler);
       break;
     }
@@ -3428,14 +3502,19 @@ void EpubReaderActivity::render(RenderLock&& lock) {
       } else if (!verticalSection->loadSectionFile(readerSpec(viewportWidth, viewportHeight),
                                                    /*retryDegraded=*/true)) {
         LOG_DBG("ERS", "Vertical cache not found, building...");
-        // A vertical relayout in place (font size, spacing) shows the reader's page through the early
-        // render within a few seconds, and that render already takes the HALF pass set above. A popup
-        // first costs a whole panel refresh before the build can start.
-        const bool skipIndexingPopup = reflowingInPlace && !pendingPercentJump && !pendingPageJump.has_value();
-        if (!skipIndexingPopup) GUI.drawPopup(renderer, tr(STR_INDEXING));
-        // Same force every horizontal Indexing-popup site applies: the popup paints FAST, and a
-        // rebuilt layout replaces it with shifted content -- HALF-clear or both ghost under the page.
-        pagesUntilFullRefresh = 1;
+        const int landingPage =
+            pendingPageJump.has_value() ? *pendingPageJump : (nextPageNumber > 0 ? nextPageNumber : 0);
+        // Popup up front only when the first page is known to be slow; otherwise the build loop shows
+        // it after BUILD_POPUP_DEADLINE_MS. No inflate check as on the horizontal path: a vertical
+        // build always extracts the chapter text again. A relayout in place keeps the reader's page
+        // on screen until the early render replaces it, so it gets no popup.
+        const bool relayout = reflowingInPlace && !pendingPercentJump && !pendingPageJump.has_value();
+        // The "last page" sentinel of a backward chapter turn is not a deep target: most chapters are
+        // short, and a long one gets the deadline popup.
+        const bool deepTarget = landingPage > BUILD_POPUP_PAGE_THRESHOLD && landingPage != UINT16_MAX;
+        const bool slowFirstPage = pendingPercentJump || deepTarget || currentSpineBytes() > BUILD_POPUP_BYTE_THRESHOLD;
+        buildPopupPending = !relayout;
+        if (slowFirstPage) showBuildPopup();
 
         // Building a chapter's vertical section is the single most memory-intensive step in the
         // reader (whole-chapter text extraction + XML parsing + layout, observed on a real device
@@ -3462,7 +3541,7 @@ void EpubReaderActivity::render(RenderLock&& lock) {
         // keep -1 and mid-build turns stay inert there, matching the classic wait path.
         int earlyTarget = -1;
         if (!pendingPercentJump) {
-          earlyTarget = pendingPageJump.has_value() ? *pendingPageJump : (nextPageNumber > 0 ? nextPageNumber : 0);
+          earlyTarget = landingPage;
           verticalSection->setEarlyRenderHook(this, &EpubReaderActivity::earlyRenderVerticalPageThunk, earlyTarget);
           verticalSection->setBuildNoticeHook(this, &EpubReaderActivity::buildNoticeThunk);
         }
@@ -3503,10 +3582,17 @@ void EpubReaderActivity::render(RenderLock&& lock) {
         VerticalSection::BuildStep step = verticalSection->startBuild(readerSpec(viewportWidth, viewportHeight))
                                               ? VerticalSection::BuildStep::InProgress
                                               : VerticalSection::BuildStep::Failed;
+        const uint32_t buildStartMs = millis();
         while (step == VerticalSection::BuildStep::InProgress && !(earlyTarget >= 0 && earlyPageActuallyDisplayed_) &&
                !leavingReader()) {
+          if (buildPopupPending && millis() - buildStartMs >= BUILD_POPUP_DEADLINE_MS) {
+            showBuildPopup();
+            // Drawing it may have loaded UI glyphs into the font memory released above for the build.
+            if (!buildPopupPending) releaseReloadableMemory();
+          }
           step = verticalSection->buildSomeMore(BACKGROUND_BUILD_BUDGET_MS, &leavingReader);
         }
+        buildPopupPending = false;
         // The page after it too, briefly, so the first forward turn is served from a written page.
         const uint32_t aheadStart = millis();
         while (step == VerticalSection::BuildStep::InProgress && earlyTarget >= 0 &&
@@ -3897,6 +3983,7 @@ void EpubReaderActivity::render(RenderLock&& lock) {
     // Fresh section, fresh chance: a failed lazy extension start in a previous
     // section must not suppress watermark-triggered rebuilds for this one.
     partialRebuildStartFailed = false;
+    stallRestartsLeft = MAX_STALL_RESTARTS;
 
     // A finalized cache serves every page as-is. A partial cache (suspended build from a
     // previous session) serves its pages instantly too, but a build must still run to lay
@@ -3982,15 +4069,13 @@ void EpubReaderActivity::render(RenderLock&& lock) {
         // servable, so don't restart the extension build now -- it re-lays out the WHOLE chapter
         // from page 0 (minutes of background CPU + SD writes on a giant spine), pure waste when
         // the reader never nears the watermark this session. loop() starts it lazily once the
-        // reader is within PARTIAL_REBUILD_START_MARGIN pages of the watermark.
-        if (section->isPartial() &&
-            (anchorJump ? section->getPageForAnchor(pendingAnchor).has_value()
-                        : target + PARTIAL_REBUILD_START_MARGIN < static_cast<int>(section->pageCount))) {
+        // reader is within partialRebuildStartMargin() pages of the watermark.
+        if (section->isPartial() && (anchorJump ? section->getPageForAnchor(pendingAnchor).has_value()
+                                                : target + partialRebuildStartMargin(section->pageCount) <
+                                                      static_cast<int>(section->pageCount))) {
           LOG_DBG("ERS", "Partial covers target %d of %d; deferring extension build", target, section->pageCount);
         } else {
-          const size_t spineBytes =
-              epub->getCumulativeSpineItemSize(currentSpineIndex) -
-              (currentSpineIndex > 0 ? epub->getCumulativeSpineItemSize(currentSpineIndex - 1) : 0);
+          const size_t spineBytes = currentSpineBytes();
           // Popup only when the build will actually be slow: a big spine whose HTML still needs
           // inflating (the multi-second cost), or a deep page target. A reopen with cached HTML builds
           // fast, so no popup -- that's what made an already-indexed book look like it was reindexing.
@@ -4161,31 +4246,40 @@ void EpubReaderActivity::render(RenderLock&& lock) {
   // ahead of the background builder; pages already built do no work here.
   //
   // Crossing a partial's watermark before the extension rebuild has caught up means a
-  // synchronous wait spanning the remaining prefix re-layout -- potentially tens of
-  // seconds on a giant spine. Show the indexing popup so it isn't a silent freeze
-  // (the page that replaces it takes the HALF ghost-cleanup path). Ordinary window
-  // catch-ups on a non-partial build are a page or two and stay popup-free.
+  // synchronous re-layout of the chapter from its start. With cached HTML that is usually quick,
+  // so the indexing popup shows only once the wait passes BUILD_POPUP_DEADLINE_MS. When no
+  // background build will follow, build a window ahead so the next turns don't wait again.
   if (section->isPartial() && section->currentPage >= static_cast<int>(section->pageCount)) {
-    GUI.drawPopup(renderer, tr(STR_INDEXING));
-    pagesUntilFullRefresh = 1;
-  }
-  while (section->isPartial() && section->currentPage >= static_cast<int>(section->pageCount)) {
-    // Start a build to extend a partial toward the requested page.
-    if (!section->isBuilding() && !startSectionBuild(renderSpec)) {
-      LOG_ERR("ERS", "Failed to start partial extension build");
-      section.reset();
-      showBuildError();
-      return;
-    }
-    // Extend until either the target page exists or the build completes.
-    while (!section->isBuildComplete() && section->currentPage >= static_cast<int>(section->pageCount)) {
-      if (!section->buildSomeMore(BUILD_PAGES_PER_CHUNK)) {
-        LOG_ERR("ERS", "Failed during incremental section build");
+    const bool noBackgroundBuild = partialRebuildStartFailed || buildHeapBelowFloors() || bleturner::holdsHeap();
+    const int extendTo = section->currentPage + (noBackgroundBuild ? BUILD_WINDOW_AHEAD : 0);
+    const unsigned long extendStartMs = millis();
+    bool popupArmed = false;
+    while (section->isPartial() && section->currentPage >= static_cast<int>(section->pageCount)) {
+      // Start a build to extend a partial toward the requested page.
+      if (!section->isBuilding() && !startSectionBuild(renderSpec, [this] { showBuildPopup(); })) {
+        LOG_ERR("ERS", "Failed to start partial extension build");
+        buildPopupPending = false;
         section.reset();
         showBuildError();
         return;
       }
+      // Armed after the start: the parser's size-based popup call inside startBuild stays silent.
+      if (!popupArmed) {
+        buildPopupPending = true;
+        popupArmed = true;
+      }
+      while (!section->isBuildComplete() && extendTo >= static_cast<int>(section->pageCount)) {
+        if (buildPopupPending && millis() - extendStartMs >= BUILD_POPUP_DEADLINE_MS) showBuildPopup();
+        if (!section->buildSomeMore(BUILD_PAGES_PER_CHUNK)) {
+          LOG_ERR("ERS", "Failed during incremental section build");
+          buildPopupPending = false;
+          section.reset();
+          showBuildError();
+          return;
+        }
+      }
     }
+    buildPopupPending = false;
   }
   // For an in-progress incremental build, make sure the page we're about to show has been laid out.
   if (section->isBuilding()) {
@@ -4372,6 +4466,9 @@ void EpubReaderActivity::finishPageRender(const uint16_t viewportWidth, const ui
     if (building && !HalMemory::hasPsram()) {
       discardOverlayPage();
     } else {
+      // The font caches keep their arenas while heap looks plentiful; the snapshot is about to
+      // take 48 KB of it, so give them back first.
+      releaseRenderFontMemory();
       overlayPageStored = renderer.storeBwBuffer(OVERLAY_SNAPSHOT_HEADROOM);
     }
     renderOverlay();
@@ -4483,9 +4580,10 @@ void EpubReaderActivity::silentIndexNextChapterIfNeeded(const uint16_t viewportW
   // skipped, glyphs dropped, the section stamped stale the moment it was written. Leave it unbuilt:
   // a roomier tick retries, and the foreground open (which frees more first) builds it properly.
 #ifdef BOARD_HAS_PSRAM
-  // The build's large buffers go to PSRAM here (builds measured clean at 81-90 KB). Above the
-  // build's own 64 KB font-release point, so a background build keeps the warmed glyphs.
-  constexpr uint32_t SILENT_VBUILD_MIN_ALLOC = 72 * 1024;
+  // The build's large buffers go to PSRAM here: builds measured clean from 62 KB up. After a
+  // long chapter the largest block sits near 69 KB, so a higher gate left the next chapter to
+  // the foreground build.
+  constexpr uint32_t SILENT_VBUILD_MIN_ALLOC = 64 * 1024;
 #else
   constexpr uint32_t SILENT_VBUILD_MIN_ALLOC = 96 * 1024;
 #endif
@@ -5578,8 +5676,14 @@ bool EpubReaderActivity::prewarmVerticalPageGlyphs(const VerticalPage& vpage) {
       std::accumulate(vpage.glyphs.begin(), vpage.glyphs.end(), uint8_t{0},
                       [](uint8_t m, const auto& g) { return static_cast<uint8_t>(m | (1u << (g.style & 0x03))); });
   if (styleMask == 0) styleMask = 1 << EpdFontFamily::REGULAR;
-  const std::string pageText = PageTextExtractor::fromVerticalPage(vpage);
-  fcm->prewarmCache(effectiveReaderFontId(), pageText.c_str(), styleMask, /*accumulate=*/false);
+  // Each style gets only its own glyphs: a two-glyph bold heading loaded with the whole page text
+  // costs as much as the body (a 136-glyph page took 40 KB with the heading, 16 KB without).
+  for (uint8_t style = 0; style < 4; style++) {
+    if (!(styleMask & (1u << style))) continue;
+    const std::string styleText = PageTextExtractor::fromVerticalPage(vpage, style);
+    fcm->prewarmCache(effectiveReaderFontId(), styleText.c_str(), static_cast<uint8_t>(1u << style),
+                      /*accumulate=*/false);
+  }
   return true;
 }
 
@@ -5794,6 +5898,11 @@ void EpubReaderActivity::renderVerticalGrayPlanes(const bool withText, const boo
   if (const VerticalPage* vpage = verticalSection ? verticalSection->getPage() : nullptr) {
     // Every strip re-reads an image's whole pixel cache, so images take the taller strip; text culls
     // out-of-band glyphs and stays on the smaller scratch.
+    // The post-render tail warms the next page, which evicts this one's glyphs: without them every
+    // strip of every plane loads its glyphs from SD one at a time.
+    if (withText && prewarmedVPage_ != verticalSection->currentPage && prewarmVerticalPageGlyphs(*vpage)) {
+      prewarmedVPage_ = verticalSection->currentPage;
+    }
     GrayPassSpec spec;
     spec.strips = renderer.supportsStripGrayscale();
     spec.stripRows = withImages ? 160 : 80;
@@ -5941,17 +6050,23 @@ void EpubReaderActivity::earlyRenderVerticalPage(const VerticalPage& page, const
   // EARLY_PREWARM_MARGIN free, load the glyphs on demand instead (~25 ms each from SD).
   bool skipPrewarm = false;
   if (!HalMemory::hasPsram()) {
-    constexpr uint32_t PREWARM_COST_PER_STYLE = 20 * 1024;
+    // Each style present loads its kern tables plus its own glyphs (prewarmVerticalPageGlyphs).
+    constexpr uint32_t PREWARM_COST_PER_STYLE = 4 * 1024;
+    constexpr uint32_t PREWARM_COST_PER_GLYPH = 128;
+    // Freed again when the prewarm returns: the codepoint list, SD read buffers and kern tables of
+    // the style being loaded. Measured ~15 KB above the settled cost on a two-style kanji page.
+    constexpr uint32_t PREWARM_TRANSIENT = 12 * 1024;
     constexpr uint32_t EARLY_PREWARM_MARGIN = 16 * 1024;
     const uint8_t styleMask =
         std::accumulate(page.glyphs.begin(), page.glyphs.end(), uint8_t{0},
                         [](uint8_t m, const auto& g) { return static_cast<uint8_t>(m | (1u << (g.style & 0x03))); });
-    const uint32_t cost = std::max(1, __builtin_popcount(styleMask)) * PREWARM_COST_PER_STYLE;
+    const uint32_t cost = std::max(1, __builtin_popcount(styleMask)) * PREWARM_COST_PER_STYLE +
+                          static_cast<uint32_t>(page.glyphs.size()) * PREWARM_COST_PER_GLYPH;
     // A style's glyph buffer is one block of up to ~14 KB, so a fragmented heap fails it too.
     constexpr uint32_t PREWARM_MIN_BLOCK = 16 * 1024;
     const uint32_t freeHeap = ESP.getFreeHeap();
     const uint32_t maxAlloc = ESP.getMaxAllocHeap();
-    skipPrewarm = freeHeap < cost + EARLY_PREWARM_MARGIN || maxAlloc < PREWARM_MIN_BLOCK;
+    skipPrewarm = freeHeap < cost + PREWARM_TRANSIENT + EARLY_PREWARM_MARGIN || maxAlloc < PREWARM_MIN_BLOCK;
     LOG_DBG("ERS", "Early page: free=%u maxAlloc=%u, prewarm needs ~%u: %s", freeHeap, maxAlloc, cost,
             skipPrewarm ? "glyphs on demand" : "prewarm");
   }
@@ -6623,6 +6738,77 @@ void EpubReaderActivity::syncBookFonts() {
   } else {
     bookFonts.unload(renderer);
   }
+}
+
+#if CROSSPOINT_VECTOR_FONTS
+namespace {
+TtfEpdFont* snapshotFontLookup(void* ctx, const int fontId) {
+  return static_cast<FontCacheManager*>(ctx)->getTtfFont(fontId);
+}
+
+void addSnapshotText(std::vector<PageGlyphSnapshot::Glyph>& glyphs, const int fontId, const uint8_t style,
+                     const std::string& text) {
+  for (const auto* p = reinterpret_cast<const unsigned char*>(text.c_str()); *p != '\0';) {
+    const uint32_t cp = utf8NextCodepoint(&p);
+    if (cp != 0) glyphs.push_back({fontId, style, cp});
+  }
+}
+
+void addScannedGlyph(void* ctx, const int fontId, const uint8_t style, const uint32_t codepoint) {
+  static_cast<std::vector<PageGlyphSnapshot::Glyph>*>(ctx)->push_back({fontId, style, codepoint});
+}
+}  // namespace
+#endif
+
+void EpubReaderActivity::savePageGlyphSnapshot() {
+#if CROSSPOINT_VECTOR_FONTS
+  auto* fcm = renderer.getFontCacheManager();
+  if (!epub || !fcm) return;
+  const int fontId = effectiveReaderFontId();
+  std::vector<PageGlyphSnapshot::Glyph> glyphs;
+  if (verticalSection) {
+    const VerticalPage* vpage = verticalSection->getPage();
+    if (!vpage || vpage->isImagePage()) return;
+    glyphs.reserve(vpage->glyphs.size() + 64);
+    for (const auto& g : vpage->glyphs) {
+      const auto style = static_cast<uint8_t>(g.style & 0x03);
+      if (g.renderKind == VerticalGlyph::RotatedRun || g.renderKind == VerticalGlyph::UprightRun) {
+        addSnapshotText(glyphs, fontId, style, vpage->glyphTextStr(g));
+        continue;
+      }
+      if (g.codepoint != 0 && !VerticalParsedText::isImageMarker(g.codepoint)) {
+        glyphs.push_back({fontId, style, g.codepoint});
+      }
+      // Ruby draws the body font at half size; which face it uses depends on the style.
+      const std::string& ruby = vpage->glyphTextStr(g);
+      if (useFurigana() && !ruby.empty()) {
+        addSnapshotText(glyphs, fontId, style, ruby);
+        addSnapshotText(glyphs, fontId, EpdFontFamily::REGULAR, ruby);
+      }
+    }
+  } else if (section) {
+    const auto page = section->loadPageAt(section->currentPage);
+    if (!page) return;
+    // A scan pass records every (font, style, codepoint) the page draws, headings included.
+    auto scope = fcm->createPrewarmScope();
+    page->render(renderer, fontId, 0, 0, !useFurigana());
+    glyphs.reserve(512);
+    scope.endScanAndVisit(&addScannedGlyph, &glyphs);
+  } else {
+    return;
+  }
+  PageGlyphSnapshot::save(epub->getCachePath(), glyphs, &snapshotFontLookup, fcm);
+#endif
+}
+
+void EpubReaderActivity::restorePageGlyphSnapshot() {
+#if CROSSPOINT_VECTOR_FONTS
+  auto* fcm = renderer.getFontCacheManager();
+  if (!epub || !fcm) return;
+  const auto t0 = millis();
+  const int restored = PageGlyphSnapshot::restore(epub->getCachePath(), &snapshotFontLookup, fcm);
+  if (restored > 0) LOG_DBG("ERS", "Restored %d page glyphs in %lums", restored, millis() - t0);
+#endif
 }
 
 int EpubReaderActivity::effectiveReaderFontId() const {
@@ -8395,6 +8581,7 @@ void EpubReaderActivity::applyReaderTextSettings(const bool persist) {
   // Locked because the render task can load or unload SD font variants too.
   RenderLock lock;
   sdFontSystem.ensureLoaded(renderer);
+  syncBookFonts();
 }
 
 // The More panel carries everything the classic list menu offers except the
@@ -8967,6 +9154,9 @@ void EpubReaderActivity::addBookmark() {
     RenderLock lock(*this);
     pageCount = chapterPageTotal(0);
     currentPage = shownPage(0);
+    // The toolbar's page snapshot (48 KB) is retaken by the re-render below; drop it now so
+    // resolving the position can inflate the chapter (32 KB window).
+    discardOverlayPage();
   }
 
   SavedProgressPosition progress = ProgressMapper::toSavedProgress(epub, getCurrentPosition());

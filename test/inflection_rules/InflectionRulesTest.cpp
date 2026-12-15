@@ -207,6 +207,12 @@ TEST(French, FoldsAccentedCapitals) {
   EXPECT_TRUE(contains(french("Œuvre"), "œuvre"));
 }
 
+TEST(Generic, FoldsGreekAndCyrillicCapitals) {
+  EXPECT_TRUE(contains(generic("Слово"), "слово"));
+  EXPECT_TRUE(contains(generic("Ёлка"), "ёлка"));
+  EXPECT_TRUE(contains(generic("Άνθρωπος"), "άνθρωπος"));
+}
+
 TEST(French, FoldingFeedsTheRewritePass) {
   // The rewrite pass runs on the folded stem, so one variants() call spans both.
   EXPECT_TRUE(contains(french("Élevait"), "élever"));
@@ -257,6 +263,19 @@ TEST(Generic, KeepsTheEnglishBehaviour) {
   EXPECT_TRUE(contains(generic("making"), "make"));
   EXPECT_TRUE(contains(generic("running"), "run"));
   EXPECT_TRUE(contains(generic("dog's"), "dog"));
+}
+
+// The caller takes the first candidate the index has: "hat" and "hate" are both words.
+TEST(Generic, PrefersTheEStemBeforeAnUndoubledConsonant) {
+  const auto hated = generic("hated");
+  ASSERT_FALSE(hated.empty());
+  EXPECT_EQ(hated.front(), "hate");
+  EXPECT_TRUE(contains(hated, "hat"));
+  EXPECT_EQ(generic("hoping").front(), "hope");
+  EXPECT_EQ(generic("walked").front(), "walk");
+  EXPECT_EQ(generic("played").front(), "play");
+  EXPECT_TRUE(contains(generic("visited"), "visit"));
+  EXPECT_TRUE(contains(generic("hopped"), "hop"));
 }
 
 TEST(Generic, DoesNotApplyFrenchRules) {

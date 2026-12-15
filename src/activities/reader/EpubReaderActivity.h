@@ -366,6 +366,10 @@ class EpubReaderActivity final : public ReaderActivity {
   // Set when the lazy extension start failed, so loop() doesn't retry (and log) every
   // tick; the blocking extension in render() remains the fallback past the watermark.
   bool partialRebuildStartFailed = false;
+  // Lazy restarts still allowed in this section after a heap stall suspended its build. Each
+  // waits until the heap is back above the build floors.
+  uint8_t stallRestartsLeft = 0;
+  static constexpr uint8_t MAX_STALL_RESTARTS = 2;
 
   // Last position persisted by render()'s saveProgress, used to skip redundant
   // writeAtomic calls on no-op re-renders (menu/bookmark/screenshot).
@@ -388,6 +392,9 @@ class EpubReaderActivity final : public ReaderActivity {
   // false when the heap was too tight to prewarm -- rendering still works via the slower
   // per-glyph on-demand path.
   bool prewarmVerticalPageGlyphs(const VerticalPage& vpage);
+  // Glyphs of the page the book closes on, kept in its cache for a faster reopen.
+  void savePageGlyphSnapshot();
+  void restorePageGlyphSnapshot();
   // True only while a mid-build early render is running (the build is paused mid-layout and
   // resumes the moment it returns). Selects the conservative prewarm heap floor there, and the
   // reading floor everywhere else -- see prewarmVerticalPageGlyphs().
@@ -601,6 +608,8 @@ class EpubReaderActivity final : public ReaderActivity {
   // Gate for a background build tick: true when the heap can take parse allocations.
   // Updates buildHeapPaused as a side effect.
   bool buildTickHeapGate();
+  // True when the heap is below the floors a background build tick needs.
+  static bool buildHeapBelowFloors();
   // Frees what reloads on demand (font caches, so the prewarmed-page claims go too). The one way
   // the reader trades caches for heap, in either layout.
   void releaseReloadableMemory();
@@ -661,10 +670,13 @@ class EpubReaderActivity final : public ReaderActivity {
   // Reopening a partial does NOT immediately restart its extension build (a whole-chapter
   // re-layout from page 0 -- minutes of background CPU + SD writes on a giant spine, wasted
   // when the reader never crosses the watermark that session). Instead loop() starts it once
-  // the reader is within this many pages of the watermark: at ~30s per page read and ~100-300ms
-  // per page rebuilt, this margin gives the rebuild ample runway to catch up (and finalize)
-  // before the reader arrives.
-  static constexpr int PARTIAL_REBUILD_START_MARGIN = BUILD_WINDOW_AHEAD;
+  // the reader is within partialRebuildStartMargin() pages of the watermark. The rebuild lays
+  // out every partial page again at ~100-150 ms each in the background, so the margin grows with
+  // the partial: a quarter of it keeps the rebuild ahead of a reader turning a page a second.
+  static constexpr int MIN_PARTIAL_REBUILD_START_MARGIN = BUILD_WINDOW_AHEAD;
+  static constexpr int partialRebuildStartMargin(const int partialPages) {
+    return partialPages / 4 > MIN_PARTIAL_REBUILD_START_MARGIN ? partialPages / 4 : MIN_PARTIAL_REBUILD_START_MARGIN;
+  }
   // Show the indexing popup when an initial build must lay out more than this many pages up front
   // (a deep resume/jump into a not-yet-built section), so it isn't a silent wait. Kept independent
   // of the small look-ahead window so ordinary landings stay popup-free.
@@ -683,6 +695,8 @@ class EpubReaderActivity final : public ReaderActivity {
   bool buildPopupPending = false;
   // Draw the indexing popup mid-build (parser image-probe callback and deadline backstop).
   void showBuildPopup();
+  // Uncompressed size of the current spine item, for the popup size gate.
+  size_t currentSpineBytes() const;
   // Map the cached content position into the rebuilt section (used after a
   // settings change re-paginates a chapter). Returns true if currentPage moved.
   // No-op while the section is still building or when the pagination is unchanged (plain resume).
@@ -736,6 +750,9 @@ class EpubReaderActivity final : public ReaderActivity {
   // released the section.
   ChapterPosition chapterPosition() const;
   int bookPercentFor(const ChapterPosition& position) const;
+  // Book percentage of a page in a chapter, on the status bar's page model; -1 without one.
+  int bookPercentForPage(int spineIndex, int page, int pageCount) const;
+  static int bookmarkPercent(const void* ctx, const BookmarkEntry& bookmark);
   // Opens the reader menu for the current position (short-press Confirm)
   void openReaderMenu();
   // Toolbar reader menu (see Overlay above).

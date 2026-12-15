@@ -7,6 +7,13 @@
 #include <XteinkDetect.h>
 #include <esp_sleep.h>
 
+#if FREEINK_DEVICE_METALIO_EINK4
+#include <I2cBusLock.h>
+#include <Wire.h>
+#endif
+
+#include <atomic>
+
 #if FREEINK_DEVICE_LILYGO
 #include <BoardT5S3.h>
 #endif
@@ -85,6 +92,27 @@ HalGPIO::DeviceType detectDeviceTypeWithFingerprint() {
 
 }  // namespace
 
+// Touch controllers whose INT pulses while a report is pending: GT911 (unless the
+// INT-wake build owns the pin as a level wake source) and the Picco TMA525C.
+#define CROSSPOINT_TOUCH_EDGE_LATCH ((FREEINK_TOUCH_GT911 && !FREEINK_GT911_INT_WAKE) || FREEINK_TOUCH_TMA525C)
+
+#if CROSSPOINT_TOUCH_EDGE_LATCH
+namespace {
+// Set by the ISR, cleared by consumeTouchEdge() in one atomic exchange so an
+// edge arriving between the read and the clear is never lost.
+std::atomic<bool> s_touchEdge{false};
+void IRAM_ATTR onTouchEdge() { s_touchEdge.store(true, std::memory_order_relaxed); }
+}  // namespace
+#endif
+
+bool HalGPIO::consumeTouchEdge() {
+#if CROSSPOINT_TOUCH_EDGE_LATCH
+  return s_touchEdge.exchange(false, std::memory_order_relaxed);
+#else
+  return false;
+#endif
+}
+
 void HalGPIO::begin() {
 #if FREEINK_MCU_C3
   _deviceType = detectDeviceTypeWithFingerprint();
@@ -112,6 +140,26 @@ void HalGPIO::begin() {
     pinMode(BoardConfig::ACTIVE.usbDetect, INPUT_PULLUP);
   }
   inputMgr.begin();
+#if FREEINK_DEVICE_METALIO_EINK4
+  slowMetalioBus();
+#endif
+#if CROSSPOINT_TOUCH_EDGE_LATCH
+  // Latch the touch INT edge so the idle loop can end its sleep slice on a
+  // touch (consumeTouchEdge), as it does on a button.
+  {
+    const auto controller = BoardConfig::ACTIVE.touch.controller;
+    bool latch = false;
+#if FREEINK_TOUCH_GT911 && !FREEINK_GT911_INT_WAKE
+    latch |= controller == BoardConfig::TouchController::Gt911;
+#endif
+#if FREEINK_TOUCH_TMA525C
+    latch |= controller == BoardConfig::TouchController::Tma525c;
+#endif
+    if (latch && inputMgr.hasTouch() && BoardConfig::ACTIVE.touch.irq >= 0) {
+      attachInterrupt(digitalPinToInterrupt(BoardConfig::ACTIVE.touch.irq), onTouchEdge, CHANGE);
+    }
+  }
+#endif
 #if FREEINK_DEVICE_LILYGO
   // T5S3 IO48 key sits behind the PCA9535 expander. Mirrors BoardT5S3::begin(), which also
   // re-inits I2C/SPI and is unsafe to call here. inputMgr.begin() has started Wire.
@@ -158,7 +206,23 @@ void HalGPIO::updateInjectedTouch() {
   }
 }
 
+#if FREEINK_DEVICE_METALIO_EINK4
+// At 400 kHz, gauge (BQ27220) traffic can leave the shared bus unusable for 2 s, and the button
+// expander, touch, RTC and IMU on it fail meanwhile. setClock() re-adds every device at the new speed; later
+// Wire.begin() calls leave a started bus as it is. The bus may not be up yet when begin() runs
+// (a late expander), so update() retries until it is.
+void HalGPIO::slowMetalioBus() {
+  if (metalioBusSlowed || !BoardConfig::isMetalioEInk4() || !i2cIsInit(0)) return;
+  const freeink::I2cBusLock busLock;
+  metalioBusSlowed = Wire.setClock(100000);
+  if (!metalioBusSlowed) LOG_ERR("GPIO", "I2C clock change to 100 kHz failed");
+}
+#endif
+
 void HalGPIO::update() {
+#if FREEINK_DEVICE_METALIO_EINK4
+  slowMetalioBus();
+#endif
   inputMgr.update();
   if (inputMgr.wasTouchPressed()) injTouchHeldValid_ = false;  // a real touch reports its own time
   updateInjectedTouch();
@@ -354,12 +418,15 @@ bool HalGPIO::isXteinkDevice() const {
          BoardConfig::ACTIVE.board == BoardConfig::Board::XteinkX4;
 }
 
-bool HalGPIO::verifyPowerButtonWakeup() {
+bool HalGPIO::verifyPowerButtonWakeup(const unsigned long minimumHoldMs) {
   // M5Paper v1.1: the classic ESP32's reset-to-setup() latency exceeds a normal
   // wheel click, so a click wake is always released before this samples and
   // verification would re-sleep on every wake. Its wheel has hard external
   // pull-ups, so the ghost-wake debounce this implements is not needed.
-  if (BoardConfig::isPaperMono() || BoardConfig::isM5PaperV11() || BoardConfig::ACTIVE.input.power < 0) {
+  // Metalio: its power-switch chip already demanded a real press, and the board usually boots
+  // after the button is released, so a hold check would power it straight back off.
+  if (BoardConfig::isPaperMono() || BoardConfig::isM5PaperV11() || BoardConfig::isMetalioEInk4() ||
+      BoardConfig::ACTIVE.input.power < 0) {
     return true;
   }
 
@@ -371,7 +438,10 @@ bool HalGPIO::verifyPowerButtonWakeup() {
     delay(1);
     inputMgr.update();
   }
-  return heldAtFirstSample && inputMgr.isPowerButtonPhysicallyPressed();
+  if (!heldAtFirstSample || !inputMgr.isPowerButtonPhysicallyPressed()) return false;
+
+  while (millis() < minimumHoldMs && inputMgr.isPowerButtonPhysicallyPressed()) delay(5);
+  return inputMgr.isPowerButtonPhysicallyPressed();
 }
 
 bool HalGPIO::isUsbConnected() const {
@@ -386,11 +456,18 @@ bool HalGPIO::isUsbConnected() const {
   // A charger IC that reports its input rail (BQ25896, SGM41562, M5 PMIC)
   // answers directly; otherwise infer from charging state, where charge
   // termination at 100% reads as "not connected".
+  // update() asks every loop pass and each answer here costs I2C reads, so it is reused for
+  // USB_INFER_INTERVAL_MS.
+  constexpr unsigned long USB_INFER_INTERVAL_MS = 1000;
+  const unsigned long now = millis();
+  if (usbInferredValid && now - usbInferredAt < USB_INFER_INTERVAL_MS) return usbInferred;
   static const BatteryMonitor battery;
   bool known = false;
   const bool present = battery.isExternalPowerPresent(&known);
-  if (known) return present;
-  return battery.isCharging();
+  usbInferred = known ? present : battery.isCharging();
+  usbInferredAt = now;
+  usbInferredValid = true;
+  return usbInferred;
 }
 
 bool HalGPIO::coldBootImpliesPowerButton() const {

@@ -669,6 +669,11 @@ int MangaReaderActivity::getProgressBasisPoints() const {
 
 void MangaReaderActivity::render(RenderLock&&) {
   if (!book) return;
+  renderActive_ = true;
+  struct RenderActiveReset {
+    std::atomic<bool>& flag;
+    ~RenderActiveReset() { flag = false; }
+  } renderActiveReset{renderActive_};
 
   if (outlineOnlyUpdate_) {
     outlineOnlyUpdate_ = false;
@@ -1288,9 +1293,11 @@ void MangaReaderActivity::prefetchTaskLoop() {
 
 bool MangaReaderActivity::prefetchShouldCancel(const void* selfPtr) {
   const auto* self = static_cast<const MangaReaderActivity*>(selfPtr);
-  // Exit: the activity is tearing down. peek: a real render holds (or has just taken) the
-  // rendering mutex -- the foreground work the background warm must never compete with.
-  return self->prefetchExitRequested || RenderLock::peek();
+  // Exit: the activity is tearing down. renderActive_: a real render is running -- the
+  // foreground work the background warm must never compete with.
+  if (!self->prefetchExitRequested && !self->renderActive_) return false;
+  self->prefetchCancelled_ = true;
+  return true;
 }
 
 void MangaReaderActivity::postPrefetchJob(PrefetchJob&& job) {
@@ -1342,6 +1349,7 @@ void MangaReaderActivity::applyPrefetchResult() {
 }
 
 void MangaReaderActivity::workerWarmNextPage() {
+  prefetchCancelled_ = false;
   prefetchResult.pending = true;  // every exit path below hands a result (possibly a deferral) back
   // Defer, don't consume, while a render is active or teardown started: completed stays false,
   // so the loop retries after the next dwell.
@@ -1394,7 +1402,7 @@ void MangaReaderActivity::workerWarmNextPage() {
       Storage.remove(tmpPath.c_str());
     }
     prefetchResult.completed = true;
-  } else if (!prefetchShouldCancel(this)) {
+  } else if (!prefetchCancelled_) {
     // Genuine decode failure (not a cancellation): give up for this page, old-code policy.
     // The converter already dropped its partial tmp.
     prefetchResult.completed = true;
@@ -1403,6 +1411,7 @@ void MangaReaderActivity::workerWarmNextPage() {
 }
 
 void MangaReaderActivity::workerWarmPanel() {
+  prefetchCancelled_ = false;
   prefetchResult.pending = true;  // every exit path below hands a result (possibly a deferral) back
   if (prefetchShouldCancel(this)) return;
 
@@ -1483,7 +1492,7 @@ void MangaReaderActivity::workerWarmPanel() {
       Storage.remove(tmpPath.c_str());
     }
     prefetchResult.completed = true;
-  } else if (!prefetchShouldCancel(this)) {
+  } else if (!prefetchCancelled_) {
     prefetchResult.completed = true;  // genuine failure: give up for this slot, old-code policy
   }
   // Cancelled: completed stays false (dims, if probed, still get published) -> retried later.
@@ -1738,7 +1747,7 @@ void MangaReaderActivity::saveProgress() const {
   const uint32_t count = book->getPageCount();
   const bool finished = currentPage >= count || (openedFinished && count > 0 && currentPage == count - 1);
   const uint32_t savedPage = finished ? count : currentPage;
-  uint8_t data[7];
+  uint8_t data[8];
   data[0] = savedPage & 0xFF;
   data[1] = (savedPage >> 8) & 0xFF;
   data[2] = (savedPage >> 16) & 0xFF;
@@ -1746,6 +1755,7 @@ void MangaReaderActivity::saveProgress() const {
   int16_t panelVal = static_cast<int16_t>(currentPanel);
   memcpy(data + 4, &panelVal, 2);
   data[6] = panelsOnlyMode ? 1 : 0;
+  data[7] = panelPrefetchArmed ? 1 : 0;
 
   ProgressFile::writeAtomic(cachePath, data, sizeof(data));
 }
@@ -1756,7 +1766,7 @@ void MangaReaderActivity::loadProgress() {
 
   HalFile f;
   if (ProgressFile::openForRead("MNG", cachePath, f)) {
-    uint8_t data[7] = {};
+    uint8_t data[8] = {};
     const int bytesRead = f.read(data, sizeof(data));
     if (bytesRead >= 6) {
       currentPage = data[0] | (data[1] << 8) | (data[2] << 16) | (data[3] << 24);
@@ -1765,6 +1775,8 @@ void MangaReaderActivity::loadProgress() {
       currentPanel = panelVal;
       // Six-byte progress files predate this setting and default to normal full-page mode.
       panelsOnlyMode = bytesRead >= 7 && data[6] != 0;
+      // Panel zoom was used in this book before: warm first panels from the first page shown.
+      panelPrefetchArmed = (bytesRead >= 8 && data[7] != 0) || panelsOnlyMode || currentPanel >= 0;
 
       // A page past the end is a finished book: open on its last page.
       openedFinished = currentPage >= book->getPageCount();

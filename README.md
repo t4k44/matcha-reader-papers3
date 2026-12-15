@@ -39,7 +39,7 @@ Look up any word on the page, in vertical or horizontal text. In Japanese and Ch
 
 **Sentence mining.** Save a word with its sentence to a CSV per language that Anki imports as is. Choose **Sentence cards** (a word is saved once per sentence) or **Word cards** (a word is saved only once) in Dictionary Settings. Japanese words also get their furigana per kanji, from the book or the dictionary. See [Guide §6.1](USER_GUIDE.md#sentence-mining).
 
-**Vocabulary history.** Optionally keep every word you look up, in any language and in manga, in `Vocabulary.txt` on the SD card. See [Guide §6.1](USER_GUIDE.md#vocabulary-history).
+**Vocabulary history.** Optionally keep every word you look up, in any language and in manga, in `vocabulary.jsonl` on the SD card. See [Guide §6.1](USER_GUIDE.md#vocabulary-history).
 
 **Page translation.** Translates the page with Gemini, into English or a language you pick in the settings, in the same panel. Needs Wi-Fi and your own API key. Without a key, the Translate tab, the Translate Page menu row and the Translate button on a selection are hidden. See [Guide §6.2](USER_GUIDE.md#62-page-translation).
 
@@ -72,7 +72,7 @@ Vertical text is detected from the book, with right-to-left columns, kinsoku, em
 
 With the Japanese dictionaries installed:
 
-Conjugated words resolve to their dictionary form: 食べませんでした finds 食べる. A name the book gives furigana for is picked whole. Vocabulary, names and grammar each come from their own dictionary (Jitendex and JMdict). With a kanji dictionary installed (KANJIDIC, Wiktionary 漢字 or any other Yomitan kanji dictionary), a lookup also shows a page for each kanji of the word (convert it with `--name kanji`). Converted with `--pitch` and a pitch-accent dictionary (NHK 2016), the reading shows its pitch as a line over the high syllables. Dictionaries with pictures (デジタル大辞泉) can keep them, converted with `--images`; the panel draws them in the entry.
+Conjugated words resolve to their dictionary form: 食べませんでした finds 食べる. A name the book gives furigana for is picked whole. Vocabulary, names and grammar each come from their own dictionary (Jitendex and JMdict). With a kanji dictionary installed (KANJIDIC, Wiktionary 漢字 or any other Yomitan kanji dictionary), a lookup also shows a page for each kanji of the word (convert it with `--name kanji`). Converted with `--pitch` and a pitch-accent dictionary (NHK 2016, or kanjium's `accents.txt`), the reading shows its pitch as a line over the high syllables. Converted with `--partners` and a word-partner file from Japanese Wikipedia (CC BY-SA 4.0), the entry for a word's main reading ends with up to three words most strongly linked to it: 雨 shows "Often with: が降る · に濡れる · 激しい". Dictionaries with pictures (デジタル大辞泉) can keep them, converted with `--images`; the panel draws them in the entry.
 
 See [Guide §6.3](USER_GUIDE.md#63-japanese-books).
 

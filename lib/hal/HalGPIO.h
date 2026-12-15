@@ -44,6 +44,15 @@ class HalGPIO {
 #endif
 
   bool lastUsbConnected = false;
+#if FREEINK_DEVICE_METALIO_EINK4
+  bool metalioBusSlowed = false;
+  void slowMetalioBus();
+#endif
+  // isUsbConnected() without a USB-detect pin reads the battery gauge or charger over I2C. The loop
+  // and render tasks both write these unlocked; a race costs at most one stale answer.
+  mutable unsigned long usbInferredAt = 0;
+  mutable bool usbInferred = false;
+  mutable bool usbInferredValid = false;
   bool usbStateChanged = false;
   uint8_t previousCapacitivePageButtons = 0;
   bool capacitivePagePressed = false;
@@ -150,6 +159,9 @@ class HalGPIO {
   // or the T5S3 expander key, one I2C read), without going through the debounced state.
   // Cheap enough to call every few ms.
   bool rawInputActive();
+  // True once since the last call if the touch controller signalled a report
+  // (GT911 INT edge). Lets an idle wait end on a touch as it does on a button.
+  bool consumeTouchEdge();
   bool hasTouch() const;
   // Capacitive Home key reported by the touch controller (X4 Pro). The tap
   // event fires on release and excludes a long hold.
@@ -192,10 +204,10 @@ class HalGPIO {
   bool wasTouchActivity() const;
   void setSharedConfirmPowerShortPressEmitsPower(bool enabled);
 
-  // Verify that the physical power button remains held through input debounce.
+  // Verify that the physical power button remains held until minimumHoldMs after boot.
   // Returns true if verification succeeded, false if device should return to sleep.
   // Should only be called when wakeup reason is PowerButton.
-  bool verifyPowerButtonWakeup();
+  bool verifyPowerButtonWakeup(unsigned long minimumHoldMs);
 
   // Check if USB is connected
   bool isUsbConnected() const;

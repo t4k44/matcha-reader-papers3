@@ -1638,6 +1638,47 @@ def load_yomitan_pitch(path: str) -> dict:
     return pitch
 
 
+def load_kanjium_pitch(path: str) -> dict:
+    """kanjium's accents.txt (word, reading, downsteps such as "0,2" or "(副)0,(名)3"; an empty
+    reading means the word is kana) to the same shape as load_yomitan_pitch."""
+    pitch = {}
+    with open(path, encoding="utf-8-sig") as f:
+        for line in f:
+            cols = line.rstrip("\n").split("\t")
+            if len(cols) < 3 or not cols[0]:
+                continue
+            positions = [int(n) for n in re.findall(r"\d+", re.sub(r"\([^)]*\)", "", cols[2]))]
+            if not positions:
+                continue
+            for key in ((cols[0], cols[1] or cols[0]), (cols[0], "")):
+                known = pitch.setdefault(key, [])
+                known.extend(p for p in positions if p not in known)
+    print(f"Pitch accents {path}: {sum(1 for k in pitch if k[1])} readings")
+    return pitch
+
+
+def load_pitch(path: str) -> dict:
+    import zipfile
+
+    pitch = load_yomitan_pitch(path) if zipfile.is_zipfile(path) else load_kanjium_pitch(path)
+    if not pitch:
+        print(f"Warning: {path} has no pitch readings", file=sys.stderr)
+    return pitch
+
+
+def load_pitches(paths: list) -> dict:
+    """Each --pitch file in turn; a later file only fills words the earlier ones lack."""
+    pitch = {}
+    for path in paths:
+        for key, value in load_pitch(path).items():
+            pitch.setdefault(key, value)
+    return pitch
+
+
+def _hiragana(text: str) -> str:
+    return "".join(chr(ord(c) - 0x60) if "ァ" <= c <= "ヶ" else c for c in text)
+
+
 _READING_LINE_RE = re.compile(r"^【([^】]*)】(｛[^｝]*｝)?")
 
 
@@ -1646,6 +1687,9 @@ def apply_pitch(records: list, pitch: dict) -> list:
     draws a line over the high morae. A kana-only headword (no reading line) gets one too."""
     if not pitch:
         return records
+    folded = {}
+    for (w, r), v in pitch.items():
+        folded.setdefault((_hiragana(w), _hiragana(r)), v)
     out = []
     count = 0
     for hw, d, p, pos in records:
@@ -1657,13 +1701,95 @@ def apply_pitch(records: list, pitch: dict) -> list:
             source, text = text[:cut], text[cut:]
         m = _READING_LINE_RE.match(text)
         reading = m.group(1) if m else word
-        positions = pitch.get((word, reading)) or (pitch.get((word, "")) if not m else None)
+        keys = [(word, reading)] + ([(word, "")] if not m else [])
+        positions = next((pitch[k] for k in keys if k in pitch), None)
+        # Only a word with kanji: kana words in the other script are often different words (です, デス).
+        if not positions and _hiragana(word) != _hiragana(reading):
+            positions = folded.get((_hiragana(word), _hiragana(reading)))
         if positions:
             mark = "｟" + str(positions[0]) + "｠"
             text = text[:m.end()] + mark + text[m.end():] if m else "【" + word + "】" + mark + "\n" + text
             count += 1
         out.append((hw, _utf8(source + text), p, pos))
     print(f"Pitch accent added to {count} entries")
+    return out
+
+
+_KANA_ONLY = re.compile(r"[\u3040-\u30ff]+")
+
+
+def load_partners(path: str, limit: int = 3) -> tuple:
+    """Kehai's partners-wikipedia.tsv (head, head_form, particle, tail, tail_form, kind, count, score)
+    to {word: [up to `limit` partner phrases, best score first]}. A word matches by lemma or by written
+    form; as the head it gets "particle + tail form" (雨 → が降る), as the tail "head form + particle".
+    A kana form of a lemma not written in kana (ウサギ of 兎, but also かい of 甲斐 and ラム of ＲＡＭ)
+    goes only into the second dict, for entries the dictionary marks as usually written in kana."""
+    rows = []
+    lemmas_of = {}
+    with open(path, encoding="utf-8-sig") as f:
+        for line in f:
+            cols = line.rstrip("\n").split("\t")
+            if line.startswith("#") or len(cols) < 8:
+                continue
+            try:
+                score = float(cols[7])
+            except ValueError:
+                continue
+            rows.append((score, *cols[:5]))
+            lemmas_of.setdefault(cols[1], set()).add(cols[0])
+            lemmas_of.setdefault(cols[4], set()).add(cols[3])
+    # A form shared by several lemmas (する: 擦る, 為る) would merge their partners, so it is skipped.
+    found = {}
+    found_kana = {}
+    for score, head, head_form, particle, tail, tail_form in rows:
+        for lemma, form, text in ((head, head_form, particle + tail_form), (tail, tail_form, head_form + particle)):
+            if lemma:
+                found.setdefault(lemma, []).append((score, text))
+            if not form or form == lemma or len(lemmas_of[form]) > 1:
+                continue
+            kana_of_kanji = _KANA_ONLY.fullmatch(form) and not _KANA_ONLY.fullmatch(lemma)
+            (found_kana if kana_of_kanji else found).setdefault(form, []).append((score, text))
+
+    def best(scored):
+        return list(dict.fromkeys(text for _, text in sorted(scored, key=lambda r: -r[0])))[:limit]
+
+    partners = {word: best(scored) for word, scored in found.items()}
+    kana_partners = {word: best(scored + found.get(word, [])) for word, scored in found_kana.items()}
+    print(f"Word partners {path}: {len(partners)} words, {len(kana_partners)} more if usually kana")
+    return partners, kana_partners
+
+
+def apply_partners(records: list, partners: dict, kana_partners: dict = None) -> list:
+    """Add `→ Often with: A · B · C` at the end of each entry's body, above a trailing source line
+    (JMdict | Tatoeba), which the device drops. Kana reading records are left alone, and so is any
+    record below its headword's top priority: 降る's くだる sense must not show ふる's partners.
+    `kana_partners` apply only to an entry with Jitendex's [kana] tag (usually written in kana)."""
+    top = {}
+    for hw, _, p, _ in records:
+        top[hw] = max(p, top.get(hw, p))
+    out = []
+    count = 0
+    for hw, d, p, pos in records:
+        if pos & POS_READING or p < top[hw]:
+            out.append((hw, d, p, pos))
+            continue
+        word = hw.decode("utf-8")
+        text = d.decode("utf-8")
+        texts = (kana_partners or {}).get(word) if "[kana]" in text else None
+        texts = texts or partners.get(word)
+        if not texts:
+            out.append((hw, d, p, pos))
+            continue
+        line = "→ Often with: " + " · ".join(texts)
+        body, _, last = text.rpartition("\n")
+        if body and any(name in last for name in ("JMdict", "JMnedict", "Tatoeba")):
+            kept = body.rstrip("\n")
+            text = kept + "\n" + line + body[len(kept):] + "\n" + last
+        else:
+            text = text.rstrip("\n") + "\n" + line
+        count += 1
+        out.append((hw, _utf8(text), p, pos))
+    print(f"Word partners added to {count} entries")
     return out
 
 
@@ -2372,8 +2498,13 @@ def main():
     parser.add_argument(
         "--pitch",
         action="append",
-        help="Japanese: a Yomitan pitch-accent dictionary (NHK 2016, 大辞泉): the lookup panel draws "
-        "a line over the high syllables of each reading. Repeat for a fallback.",
+        help="Japanese: a Yomitan pitch-accent dictionary (NHK 2016, 大辞泉) or kanjium's accents.txt: "
+        "the lookup panel draws a line over the high syllables of each reading. Repeat for a fallback.",
+    )
+    parser.add_argument(
+        "--partners",
+        help="Japanese: a word-partner TSV built from Japanese Wikipedia (CC BY-SA 4.0). The lookup "
+        "panel shows up to three common partners as an \"Often with:\" line.",
     )
     parser.add_argument(
         "--images",
@@ -2425,9 +2556,11 @@ def main():
     seen = {}  # CC-CEDICT entries already converted from an earlier input -> has a Cantonese reading
     bilingual_headwords = set()  # what CC-CEDICT left in the vocabulary; see keep_names_together
     titles = []
+    partners_need_jitendex = False
     for path in args.input:
         fmt = args.format or detect_format(path, args.lang)
         print(f"{path}: format {fmt}")
+        partners_need_jitendex |= fmt != "yomitan"
         title = DEFAULT_TITLES.get(fmt, "")
         if fmt == "mdict":
             part = convert_mdict(path)
@@ -2465,6 +2598,13 @@ def main():
     if name_records:
         records, name_records = keep_names_together(records, name_records, bilingual_headwords)
 
+    # Before --frequency, which gives every record of a headword one priority.
+    if args.partners and not chinese and args.name == "vocab":
+        if partners_need_jitendex:
+            print("Warning: --partners is meant for Jitendex; with other input, every equally common "
+                  "reading of a kanji word gets the partner line, and words usually written in kana get none.")
+        records = apply_partners(records, *load_partners(args.partners))
+
     if args.frequency:
         priorities = load_frequency(args.frequency, args.frequency_kind)
         shares = shared_simplified_counts(trads_of)
@@ -2472,11 +2612,7 @@ def main():
         name_records = apply_frequency(name_records, priorities, twins, shares)
 
     if args.pitch and not chinese:
-        pitch = {}
-        for path in args.pitch:
-            for key, value in load_yomitan_pitch(path).items():
-                pitch.setdefault(key, value)
-        records = apply_pitch(records, pitch)
+        records = apply_pitch(records, load_pitches(args.pitch))
 
     title = args.title or ""
     if not title and titles:

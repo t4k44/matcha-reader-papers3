@@ -1,11 +1,13 @@
 #pragma once
 
+#include <BoardConfig.h>
 #include <CrossPointSettings.h>
 #include <GfxRenderer.h>
 #include <HalClock.h>
 #include <HalGPIO.h>
 #include <HalTiltSensor.h>
 #include <Logging.h>
+#include <TrustedTime.h>
 #include <components/bars/tap-zones.h>
 
 #include <cctype>
@@ -20,6 +22,7 @@
 #include "MappedInputManager.h"
 #include "ReadingStatsStore.h"
 #include "activities/ActivityManager.h"
+#include "stats/PendingSessions.h"
 #include "util/StatsDay.h"
 
 namespace ReaderUtils {
@@ -85,6 +88,13 @@ inline bool flushReadingStats(unsigned long& sessionStartMs, const bool force = 
   // longer tracks that choice. localtime_r into a stack tm: the shared static buffer
   // is not safe with the render task also converting time.
   const time_t now = time(nullptr);
+  // The clock is a guess after a power loss on a board without an RTC: hold the minutes until
+  // the first sync says which day they belong to (see PendingSessions).
+  if (trustedtime::clockEstimated()) {
+    if (!pendingsessions::add(static_cast<int64_t>(now), minutes, bookPath, language)) return false;
+    sessionStartMs = pause ? millis() : sessionStartMs + static_cast<unsigned long>(minutes) * 60000UL;
+    return true;
+  }
   struct tm t = {};
   localtime_r(&now, &t);
   // The day counts from Settings > Insights > Day Starts At; the time-of-day bucket uses the clock.
@@ -370,8 +380,11 @@ inline bool isInTouchMenuZone(const GfxRenderer& renderer, const int x, const in
   return x >= zoneWidth && x < width - zoneWidth && y >= zoneHeight && y < height - zoneHeight;
 }
 
+// Touch off disables the tap like other page taps. The menu then needs Confirm
+// or a power-button shortcut; the control center can turn touch back on.
 inline bool isTouchMenuTap(const GfxRenderer& renderer, const MappedInputManager& input) {
   if (!input.hasTouch()) return false;
+  if (!SETTINGS.touchReaderControls) return false;
   int x = 0;
   int y = 0;
   return input.wasScreenTapped(x, y) && isInTouchMenuZone(renderer, x, y);
@@ -379,8 +392,7 @@ inline bool isTouchMenuTap(const GfxRenderer& renderer, const MappedInputManager
 
 // Reader menu opens on the menu edge-swipe or a center-third tap. Home-key
 // actions are configured separately from screen gestures.
-// Menu gestures honor showReaderMenu independently of touchReaderControls,
-// which only gates page-turn touch zones in detectTouchPageTurn().
+// Swipe Up still opens the menu with touch off; the center tap does not.
 // A vertical swipe inside a dictionary panel: +1 to read further down a long entry (finger moves
 // up, as when scrolling on a phone), -1 to go back up, 0 otherwise. Independent of
 // touchReaderControls on purpose -- that setting chooses how PAGES turn, and scrolling an entry
@@ -494,8 +506,12 @@ inline bool handleBackNavigation(const MappedInputManager& mappedInput, Activity
     return false;
   }
 
-  const bool backTriggered = mappedInput.wasLongPressed(MappedInputManager::Button::Back, GO_BACK_OR_HOME_MS) ||
-                             mappedInput.wasReleased(MappedInputManager::Button::Back);
+  const bool isBackSharedWithPower = (BoardConfig::ACTIVE.input.back == BoardConfig::ACTIVE.input.power &&
+                                      BoardConfig::ACTIVE.input.back != BoardConfig::PIN_UNASSIGNED);
+  const bool backTriggered =
+      (!isBackSharedWithPower && mappedInput.wasLongPressed(MappedInputManager::Button::Back, GO_BACK_OR_HOME_MS)) ||
+      (mappedInput.wasReleased(MappedInputManager::Button::Back) &&
+       (!isBackSharedWithPower || mappedInput.getHeldTime() < GO_BACK_OR_HOME_MS));
   if (!backTriggered) return false;
 
   const bool longPress = mappedInput.getHeldTime() >= GO_BACK_OR_HOME_MS;
