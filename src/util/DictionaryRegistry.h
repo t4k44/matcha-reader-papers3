@@ -20,7 +20,9 @@ inline constexpr size_t MAX_NAME_BYTES = 128;
 
 // Scan /dictionaries/*/ and /.dictionaries/*/ for dictionaries. Folders with
 // multiple index stems are ambiguous and skipped. Result is sorted
-// case-insensitively by name.
+// case-insensitively by name. Empty when a folder listing ended early (low
+// heap): a partial list is never returned. With no list the settings show no
+// dictionary row, so a save cannot clear the chosen dictionary.
 void discover(std::vector<DictionaryEntry>& out);
 
 // Resolve a folder name to its extensionless base path

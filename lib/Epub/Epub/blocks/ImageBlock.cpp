@@ -1,5 +1,6 @@
 #include "ImageBlock.h"
 
+#include <Fnv1a.h>
 #include <FontCacheManager.h>
 #include <FsHelpers.h>
 #include <GfxRenderer.h>
@@ -13,7 +14,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <utility>
 
+#include "Epub/PageReadHeap.h"
 #include "Epub/converters/DirectPixelWriter.h"
 #include "Epub/converters/ImageDecoderFactory.h"
 #include "Epub/converters/PngToFramebufferConverter.h"
@@ -29,8 +32,8 @@
 // - uint16_t height
 // - uint8_t pixels[...] - 2 bits per pixel, packed (4 pixels per byte), row-major order
 
-ImageBlock::ImageBlock(const std::string& imagePath, const std::string& srcPath, int16_t width, int16_t height)
-    : imagePath(imagePath), srcPath(srcPath), width(width), height(height) {}
+ImageBlock::ImageBlock(std::string imagePath, std::string srcPath, int16_t width, int16_t height)
+    : imagePath(std::move(imagePath)), srcPath(std::move(srcPath)), width(width), height(height) {}
 
 void* ImageBlock::extractCtx = nullptr;
 ImageBlock::ExtractFn ImageBlock::extractFn = nullptr;
@@ -74,14 +77,7 @@ constexpr size_t MAX_RENDER_IMAGE_FAILURES = 16;
 uint64_t failedImageHashes[MAX_RENDER_IMAGE_FAILURES];
 size_t failedImageCount = 0;
 
-uint64_t imagePathHash(const std::string& path) {
-  uint64_t hash = 14695981039346656037ull;
-  for (const char c : path) {
-    hash ^= static_cast<uint8_t>(c);
-    hash *= 1099511628211ull;
-  }
-  return hash;
-}
+uint64_t imagePathHash(const std::string& path) { return fnv1a::hash64(path.data(), path.size()); }
 
 bool imageFailedThisRender(const std::string& path) {
   const uint64_t hash = imagePathHash(path);
@@ -451,8 +447,6 @@ bool ImageBlock::hasValidCache() const {
   return readValidCacheHeader(cacheFile, width, height, cachedWidth, cachedHeight);
 }
 
-bool ImageBlock::needsDecode() const { return !imageFailedThisRender(imagePath) && !hasValidCache(); }
-
 void ImageBlock::clearRenderFailures() {
   failedImageCount = 0;
   decodeFailedThisRender = false;
@@ -477,10 +471,6 @@ bool ImageBlock::consumeDeferredDecode() {
 }
 
 void ImageBlock::releaseRenderCache() { releasePxcSlot(); }
-
-void ImageBlock::renderPlaceholder(GfxRenderer& renderer, const int x, const int y) const {
-  renderPlaceholderAt(renderer, x, y, width, height);
-}
 
 // Sized form: render() needs the placeholder to match the geometry it actually drew at, which for
 // a rotated block is the fitted size in the rotated frame, not the stored natural size.
@@ -674,20 +664,24 @@ bool ImageBlock::serialize(HalFile& file) {
   return true;
 }
 
-std::unique_ptr<ImageBlock> ImageBlock::deserialize(HalFile& file) {
+std::unique_ptr<ImageBlock> ImageBlock::deserialize(HalFile& file, bool* const lowMemory) {
   std::string path;
   std::string src;
-  serialization::readString(file, path);
-  serialization::readString(file, src);
   int16_t w, h;
-  serialization::readPod(file, w);
-  serialization::readPod(file, h);
   bool rot = false;
   int16_t reserve = 0;
-  serialization::readPod(file, rot);
-  serialization::readPod(file, reserve);
-  auto block = std::unique_ptr<ImageBlock>(new (std::nothrow) ImageBlock(path, src, w, h));
-  if (block && rot) block->setRotated(true, reserve);
+  if (!readPageString(file, path, lowMemory) || !readPageString(file, src, lowMemory) ||
+      !serialization::readPods(file, w, h, rot, reserve)) {
+    LOG_ERR("IMG", "Failed to read image record");
+    return nullptr;
+  }
+  auto block = std::unique_ptr<ImageBlock>(new (std::nothrow) ImageBlock(std::move(path), std::move(src), w, h));
+  if (!block) {
+    LOG_ERR("IMG", "OOM: ImageBlock");
+    if (lowMemory) *lowMemory = true;
+    return nullptr;
+  }
+  if (rot) block->setRotated(true, reserve);
   return block;
 }
 

@@ -8,7 +8,7 @@
 
 class ImageBlock final : public Block {
  public:
-  ImageBlock(const std::string& imagePath, const std::string& srcPath, int16_t width, int16_t height);
+  ImageBlock(std::string imagePath, std::string srcPath, int16_t width, int16_t height);
   ~ImageBlock() override = default;
 
   const std::string& getImagePath() const { return imagePath; }
@@ -22,11 +22,8 @@ class ImageBlock final : public Block {
     rotated = r;
     reserveMargin_ = reserveMargin;
   }
-  bool isRotated() const { return rotated; }
 
   bool hasValidCache() const;
-  bool needsDecode() const;
-  void renderPlaceholder(GfxRenderer& renderer, int x, int y) const;
   // Sized form, used by render() so a rotated block's placeholder matches the geometry actually
   // drawn (fitted, in the rotated frame) rather than its stored natural size.
   void renderPlaceholderAt(GfxRenderer& renderer, int x, int y, int w, int h) const;
@@ -91,7 +88,8 @@ class ImageBlock final : public Block {
 
   void render(GfxRenderer& renderer, const int x, const int y);
   bool serialize(HalFile& file);
-  static std::unique_ptr<ImageBlock> deserialize(HalFile& file);
+  // As Page::deserialize().
+  static std::unique_ptr<ImageBlock> deserialize(HalFile& file, bool* lowMemory = nullptr);
 
  private:
   std::string imagePath;

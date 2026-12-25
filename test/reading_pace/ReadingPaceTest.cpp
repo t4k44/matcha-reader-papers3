@@ -5,6 +5,7 @@
 #include <filesystem>
 
 #include "ReadingPace.h"
+#include "test/ScopedTempDir.h"
 
 namespace {
 
@@ -82,12 +83,8 @@ TEST(ReadingPace, CorrectionIsCappedAtTwoAndAHalf) {
 
 class ReadingPaceFile : public ::testing::Test {
  protected:
-  void SetUp() override {
-    testRoot() = std::string("sdroot_") + ::testing::UnitTest::GetInstance()->current_test_info()->name();
-    std::filesystem::remove_all(testRoot());
-    std::filesystem::create_directories(testRoot());
-  }
-  void TearDown() override { std::filesystem::remove_all(testRoot()); }
+  void SetUp() override { testRoot() = tempDir_.path().string(); }
+  ScopedTempDir tempDir_;
 };
 
 TEST_F(ReadingPaceFile, SavesAndLoadsBothSpeeds) {
@@ -98,6 +95,22 @@ TEST_F(ReadingPaceFile, SavesAndLoadsBothSpeeds) {
   loaded.load("/pace.bin");
   EXPECT_EQ(loaded.secondsForProgress(10.0f), 60);
   EXPECT_EQ(loaded.secondsForChars(300), 60);
+}
+
+TEST_F(ReadingPaceFile, AFailedSaveKeepsTheOldFile) {
+  ReadingPace pace;
+  for (int i = 0; i < 5; i++) pace.addPage(60, 10, 300);
+  pace.save("/pace.bin");
+  for (int i = 0; i < 5; i++) pace.addPage(180, 10, 300);
+  for (bool* fault : {&HalFileTest::failNextWrite, &HalFileTest::failNextClose, &HalFileTest::failNextReplace}) {
+    *fault = true;
+    pace.save("/pace.bin");
+    EXPECT_FALSE(*fault);
+    ReadingPace loaded;
+    loaded.load("/pace.bin");
+    EXPECT_EQ(loaded.secondsForChars(300), 60);
+    EXPECT_FALSE(Storage.exists("/pace.bin.tmp"));
+  }
 }
 
 TEST_F(ReadingPaceFile, LoadsTheOldFormatWithoutCharacters) {

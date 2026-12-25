@@ -109,6 +109,9 @@ void MappedInputManager::update(const bool deferHomeButtonAction) const {
         case CrossPointSettings::PWR_SYNC_CLOCK:
           homeAction = HomeButtonAction::SyncClock;
           break;
+        case CrossPointSettings::PWR_HOME:
+          homeAction = HomeButtonAction::Home;
+          break;
         default:
           break;  // Word Lookup and Previous Page are read through wasPowerAction().
       }
@@ -134,6 +137,9 @@ void MappedInputManager::update(const bool deferHomeButtonAction) const {
         break;
       case CrossPointSettings::PWR_SYNC_CLOCK:
         homeAction = HomeButtonAction::SyncClock;
+        break;
+      case CrossPointSettings::PWR_HOME:
+        homeAction = HomeButtonAction::Home;
         break;
       default:
         break;
@@ -343,8 +349,6 @@ constexpr unsigned long TOUCH_DOWN_SELECT_DELAY_MS = 90;
 constexpr unsigned long TOUCH_HELD_OVERRIDE_WINDOW_MS = 250;
 }  // namespace
 
-bool MappedInputManager::hasTouch() const { return gpio.hasTouch(); }
-
 void MappedInputManager::rememberTouchHeldTime() const {
   touchHeldOverrideValid = true;
   touchHeldOverrideMs = gpio.lastTouchHeldMs();
@@ -401,12 +405,22 @@ bool MappedInputManager::isScreenTouchHeld(int& x, int& y) const {
   // Live contact position while the finger is down (no tap-slop gate) — drag tracking.
   float nx = 0.0f;
   float ny = 0.0f;
+#if FREEINK_CAP_TOUCH && FREEINK_CAP_FRONTLIGHT
+  if (touchView != TouchView::Live) return false;
+#endif
   if (!gpio.isTouchHeldAt(nx, ny)) return false;
   renderer.tapToLogical(nx, ny, x, y);
   return true;
 }
 
-bool MappedInputManager::wasScreenTouchReleased() const { return gpio.wasTouchReleased(); }
+bool MappedInputManager::wasScreenTouchReleased() const {
+#if FREEINK_CAP_TOUCH && FREEINK_CAP_FRONTLIGHT
+  if (touchView != TouchView::Live) return touchView == TouchView::Released;
+#endif
+  return gpio.wasTouchReleased();
+}
+
+void MappedInputManager::suppressTouchContact() const { gpio.suppressTouchContact(); }
 
 MappedInputManager::RowTouch MappedInputManager::rowTouch(int& row, const int top, const int rowStep,
                                                           const int rowCount, const int xStart, const int xEnd,
@@ -533,7 +547,8 @@ bool MappedInputManager::wasHomeGesture() const {
 #ifdef CROSSPOINT_SERIAL_TEST_HOOKS
   if (remoteInput.button == RemoteButton::Home) return true;
 #endif
-  return gpio.hasHomeKey() ? homeAction == HomeButtonAction::Home : wasBottomEdgeUpSwipe();
+  // With a Home key the bottom edge is free for the reader menu.
+  return homeAction == HomeButtonAction::Home || (!gpio.hasHomeKey() && wasBottomEdgeUpSwipe());
 }
 
 bool MappedInputManager::wasLightPanelGesture() const { return wasTopEdgeDownSwipe(); }
@@ -552,13 +567,17 @@ bool MappedInputManager::injectRemoteClick(const RemoteButton button) {
   return remoteInput.click(button);
 }
 
+bool MappedInputManager::wasConfirmAction() const {
+  return homeAction == HomeButtonAction::Confirm || comboAction == static_cast<uint8_t>(SideButtonAction::Confirm);
+}
+
 bool MappedInputManager::wasPressed(const Button button) const {
   if (button == Button::Confirm && remoteInput.button == RemoteButton::Confirm) return true;
   if (button == Button::Back && remoteInput.button == RemoteButton::Back) return true;
   if ((button == Button::NavNext || button == Button::Right) && remoteInput.button == RemoteButton::Next) return true;
   if ((button == Button::NavPrevious || button == Button::Left) && remoteInput.button == RemoteButton::Previous)
     return true;
-  if (button == Button::Confirm && homeAction == HomeButtonAction::Confirm) return true;
+  if (button == Button::Confirm && wasConfirmAction()) return true;
   if (button == Button::Back && wasBackGesture()) return true;
 #if FREEINK_CAP_TOUCH
   if (button == Button::Confirm && wasPowerConfirmClick()) return true;
@@ -583,7 +602,7 @@ bool MappedInputManager::wasReleased(const Button button) const {
   if ((button == Button::NavNext || button == Button::Right) && remoteInput.button == RemoteButton::Next) return true;
   if ((button == Button::NavPrevious || button == Button::Left) && remoteInput.button == RemoteButton::Previous)
     return true;
-  if (button == Button::Confirm && homeAction == HomeButtonAction::Confirm) return true;
+  if (button == Button::Confirm && wasConfirmAction()) return true;
   if (button == Button::Back && wasBackGesture()) return true;
 #if FREEINK_CAP_TOUCH
   if (button == Button::Confirm && wasPowerConfirmClick()) return true;
@@ -631,7 +650,10 @@ bool MappedInputManager::wasAnyReleased() const { return gpio.wasAnyReleased(); 
 
 unsigned long MappedInputManager::getHeldTime() const {
   // A mapped action has its own meaning, independent of the contact duration.
-  if (hasRemoteClick() || homeAction != HomeButtonAction::Ignore) return 0;
+  if (hasRemoteClick() || homeAction != HomeButtonAction::Ignore ||
+      comboAction != static_cast<uint8_t>(SideButtonAction::None)) {
+    return 0;
+  }
   if (!gpio.wasAnyPressed() && !gpio.wasAnyReleased() && touchHeldOverrideValid &&
       millis() - touchHeldOverrideAt <= TOUCH_HELD_OVERRIDE_WINDOW_MS) {
     return touchHeldOverrideMs;

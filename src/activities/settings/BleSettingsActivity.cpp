@@ -2,6 +2,7 @@
 
 #include <BlePageTurner.h>
 #include <GfxRenderer.h>
+#include <HalFrontlight.h>
 #include <I18n.h>
 
 #include <cstring>
@@ -17,14 +18,21 @@ namespace fui = freeink::ui;
 
 namespace {
 enum class MenuAction : int16_t { Enable, Scan, Paired, Mapping };
-constexpr bleturner::Action MAP_ACTIONS[] = {bleturner::Action::NextPage,    bleturner::Action::PrevPage,
-                                             bleturner::Action::NextChapter, bleturner::Action::PrevChapter,
-                                             bleturner::Action::Confirm,     bleturner::Action::Back,
-                                             bleturner::Action::ReaderMenu,  bleturner::Action::SaveQuote};
-constexpr StrId MAP_LABELS[] = {StrId::STR_NEXT_PAGE,       StrId::STR_PREV_PAGE,    StrId::STR_BT_NEXT_CHAPTER,
-                                StrId::STR_BT_PREV_CHAPTER, StrId::STR_CONFIRM,      StrId::STR_BACK,
-                                StrId::STR_READER_MENU,     StrId::STR_SAVE_CLIPPING};
+// Row order of Map Buttons. The light comes last: devices without one leave that row out.
+constexpr bleturner::Action MAP_ACTIONS[] = {
+    bleturner::Action::NextPage,    bleturner::Action::PrevPage,   bleturner::Action::NextChapter,
+    bleturner::Action::PrevChapter, bleturner::Action::Confirm,    bleturner::Action::Back,
+    bleturner::Action::ReaderMenu,  bleturner::Action::SaveQuote,  bleturner::Action::Bookmark,
+    bleturner::Action::Footnotes,   bleturner::Action::Dictionary, bleturner::Action::Sync,
+    bleturner::Action::Sleep,       bleturner::Action::Refresh,    bleturner::Action::NightMode,
+    bleturner::Action::ToggleLight};
+constexpr StrId MAP_LABELS[] = {
+    StrId::STR_NEXT_PAGE,       StrId::STR_PREV_PAGE,     StrId::STR_BT_NEXT_CHAPTER, StrId::STR_BT_PREV_CHAPTER,
+    StrId::STR_CONFIRM,         StrId::STR_BACK,          StrId::STR_READER_MENU,     StrId::STR_SAVE_CLIPPING,
+    StrId::STR_BOOKMARK_OPTION, StrId::STR_FOOTNOTES,     StrId::STR_DICTIONARY,      StrId::STR_SYNC_PROGRESS,
+    StrId::STR_SLEEP,           StrId::STR_FORCE_REFRESH, StrId::STR_NIGHT_MODE,      StrId::STR_TOGGLE_FRONTLIGHT};
 static_assert(std::size(MAP_ACTIONS) == std::size(MAP_LABELS));
+static_assert(std::size(MAP_ACTIONS) == static_cast<size_t>(bleturner::kLastAction), "every action needs a row");
 constexpr uint32_t SCAN_MS = 15000;
 constexpr unsigned long CLEAR_HOLD_MS = 700;
 }  // namespace
@@ -162,7 +170,7 @@ void BleSettingsActivity::refresh() {
       add(tr(STR_BT_SCAN), static_cast<int16_t>(MenuAction::Scan), st.running);
       add(tr(STR_BT_PAIRED_REMOTES), static_cast<int16_t>(MenuAction::Paired), st.running);
       auto& mapping = add(tr(STR_BT_MAP_BUTTONS), static_cast<int16_t>(MenuAction::Mapping), st.connected);
-      if (!st.connected) mapping.subtitle = tr(STR_BT_CONNECT_REMOTE);
+      mapping.subtitle = st.connected ? tr(STR_BT_GESTURES) : tr(STR_BT_CONNECT_REMOTE);
       break;
     }
     case View::Scan:
@@ -180,14 +188,18 @@ void BleSettingsActivity::refresh() {
     case View::Mapping: {
       const auto peer = bleturner::linked();
       const auto* table = bleturner::tableFor(SETTINGS.ble.remotes, SETTINGS.ble.remoteCount, peer.addr, peer.name);
-      for (uint8_t i = 0; i < std::size(MAP_ACTIONS); ++i) {
+      static_assert(std::size(MAP_ACTIONS) == MAP_ACTION_COUNT);
+      for (uint8_t i = 0; i < MAP_ACTION_COUNT; ++i) {
+        if (MAP_ACTIONS[i] == bleturner::Action::ToggleLight && !Frontlight.present()) continue;
         auto& row = add(I18N.get(MAP_LABELS[i]), i, st.connected && learnAction == bleturner::Action::None);
         bleturner::Binding binding;
         if (table && bleturner::find(*table, MAP_ACTIONS[i], binding)) {
           bleturner::formatCode(mappingValues[i], sizeof(mappingValues[i]), binding);
-          if (binding & bleturner::kHoldBit) {
+          const bool twice = bleturner::isDouble(binding);
+          if (twice || (binding & bleturner::kHoldBit)) {
             const size_t used = strlen(mappingValues[i]);
-            snprintf(mappingValues[i] + used, sizeof(mappingValues[i]) - used, " %s", tr(STR_BT_HOLD));
+            snprintf(mappingValues[i] + used, sizeof(mappingValues[i]) - used, " %s",
+                     twice ? tr(STR_BT_DOUBLE) : tr(STR_BT_HOLD));
           }
           row.value = mappingValues[i];
         } else {
@@ -195,9 +207,10 @@ void BleSettingsActivity::refresh() {
         }
         if (!st.connected)
           row.subtitle = tr(STR_BT_CONNECT_REMOTE);
-        else if (MAP_ACTIONS[i] == learnAction)
-          row.subtitle = tr(STR_BT_PRESS_REMOTE);
-        else if (i == 0)
+        else if (MAP_ACTIONS[i] == learnAction) {
+          snprintf(learnPrompt, sizeof(learnPrompt), "%s: %s", tr(STR_BT_PRESS_REMOTE), tr(STR_BT_GESTURES));
+          row.subtitle = learnPrompt;
+        } else if (i == 0)
           row.subtitle = learnNote;
       }
       break;
@@ -269,6 +282,7 @@ void BleSettingsActivity::startLearning(const int index) {
   const auto peer = bleturner::linked();
   strncpy(learnAddr, peer.addr, sizeof(learnAddr) - 1);
   learnCode = 0;
+  learnReleased = false;
   learnSinceMs = millis();
   learnNote = nullptr;
 }
@@ -285,23 +299,30 @@ void BleSettingsActivity::stepLearning() {
   const auto action = learnAction;
   bleturner::Event ev;
   while (learnAction == action && bleturner::pollEvent(ev)) {
-    if (ev.pressed) {
+    if (ev.pressed && learnReleased) {
+      const bool twice = ev.code == learnCode && ev.atMs - learnUpMs <= bleturner::kDoubleMs;
+      keepLearned(twice ? bleturner::doubleCode(learnCode) : learnCode, false);
+    } else if (ev.pressed) {
       learnCode = ev.code;
       learnPressMs = ev.atMs;
       learnSinceMs = millis();
     } else if (learnCode != 0 && ev.code == learnCode) {
       if (ev.wasRest) {
         learnCode = 0;  // the remote idling on a non-zero byte, not a button
-      } else {
+      } else if (ev.atMs - learnPressMs >= bleturner::kHoldMs) {
         // A button held past the reader's hold threshold is mapped as a hold, apart from its tap.
-        keepLearned(ev.atMs - learnPressMs >= bleturner::kHoldMs);
+        keepLearned(learnCode, true);
+      } else {
+        learnReleased = true;
+        learnUpMs = ev.atMs;
       }
     }
   }
   if (learnAction == action) {
     // Allow the full learning window for a hold before falling back to a no-release tap.
-    if (learnCode != 0 && millis() - learnSinceMs >= bleturner::kWaitMs) {
-      keepLearned(false);
+    if (learnCode != 0 && ((learnReleased && millis() - learnUpMs > bleturner::kDoubleMs) ||
+                           millis() - learnSinceMs >= bleturner::kWaitMs)) {
+      keepLearned(learnCode, false);
     } else if (learnCode == 0 && millis() - learnSinceMs >= bleturner::kWaitMs) {
       learnAction = bleturner::Action::None;
       learnNote = tr(STR_BT_NO_KEY);
@@ -313,7 +334,7 @@ void BleSettingsActivity::stepLearning() {
   }
 }
 
-void BleSettingsActivity::keepLearned(const bool hold) {
+void BleSettingsActivity::keepLearned(const uint32_t code, const bool hold) {
   // Preserve the remote's other bindings when changing the selected action.
   const auto peer = bleturner::linked();
   if (!bleturner::status().connected || strcmp(peer.addr, learnAddr) != 0) {
@@ -323,7 +344,7 @@ void BleSettingsActivity::keepLearned(const bool hold) {
   }
   bleturner::RemoteTable* table =
       bleturner::editableTable(SETTINGS.ble.remotes, SETTINGS.ble.remoteCount, peer.addr, peer.name);
-  if (table == nullptr || !bleturner::learn(*table, learnAction, learnCode, hold)) {
+  if (table == nullptr || !bleturner::learn(*table, learnAction, code, hold)) {
     learnAction = bleturner::Action::None;
     learnNote = tr(STR_BT_KEYS_NOT_SAVED);
     return;
@@ -358,12 +379,9 @@ void BleSettingsActivity::clearMapping(const int index) {
 }
 
 void BleSettingsActivity::buildScreen(UiScreen& screen) {
-  const auto& metrics = UITheme::getInstance().getMetrics();
-  screen.setContentMarginFromScreen(fui::Insets{static_cast<int16_t>(metrics.topPadding + metrics.headerHeight), 0,
-                                                static_cast<int16_t>(metrics.buttonHintsHeight), 0});
-  screen.spacer(static_cast<int16_t>(UITheme::gapBelowHeader()));
+  screen.setContentMarginFromScreen(fullWidthContentMargin());
 
-  fui::ListProps props;
+  fui::ListProps props = makeListProps();
   props.rowProvider = [](void* ctx, const uint16_t index, fui::ListItem& item) {
     item = static_cast<BleSettingsActivity*>(ctx)->rows[index];
     // UiListActivity dispatches row indices; keep Bluetooth action codes in rows.
@@ -374,6 +392,8 @@ void BleSettingsActivity::buildScreen(UiScreen& screen) {
   props.action = ACTION_ROW;
   props.inputMask = fui::InputTouch | fui::InputLongPress;  // physical buttons stay in loop()
   applySwitchStyle(props);                                  // pill switches, as everywhere else
+  props.subtitleText = screen.theme().smallText;
+  props.subtitleText.maxLines = 3;
   syncListViewport(screen, props);
   screen.list(props);
 }

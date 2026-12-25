@@ -11,24 +11,34 @@
 #include <Logging.h>
 #include <Memory.h>
 #include <Serialization.h>
-#include <XmlParserUtils.h>
-#include <expat.h>
 
 #include <algorithm>
 #include <cstring>
 #include <string>
 
+#include "AnchorTable.h"
+#include "BestEffortMark.h"
 #include "BookFontMap.h"
+#include "ChapterHtml.h"
+#include "ChapterSource.h"
+#include "ElementStyles.h"
+#include "Epub/EpubLink.h"
 #include "Epub/RubyGlossary.h"
+#include "Epub/TableStructure.h"
 #include "Epub/VerticalBatch.h"
 #include "Epub/blocks/ImageBlock.h"
 #include "Epub/converters/ImageDecoderFactory.h"
 #include "Epub/converters/ImageDimsProbe.h"
-#include "Epub/parsers/XhtmlDoctype.h"
+#include "Epub/parsers/ChapterHtmlReader.h"
 #include "GfxRenderer.h"
+#include "HeapFit.h"
 #include "PageCountEstimate.h"
+#include "PageReadHeap.h"
+#include "ParserRules.h"
 #include "ReaderFontScale.h"
-#include "VisibleTextUtils.h"
+#include "SectionHeader.h"
+#include "TocAnchors.h"
+#include "css/VerticalBlockStyle.h"
 
 namespace {
 
@@ -63,7 +73,7 @@ namespace {
 // (the displayW/displayH fallback when getDimensions fails). config.useExactDimensions stretches
 // the decode to exactly that box, so those pages rendered visibly distorted once the image finally
 // became available. Extraction is reliable now (dee87656), so a rebuild records true dimensions.
-// v102: aside/figure/figcaption joined isBlockTag (parity with the horizontal parser's
+// v102: aside/figure/figcaption became block tags (parity with the horizontal parser's
 // SECTION_FILE_VERSION 68 bump), so kakomi boxes and figure blocks on those tags now break
 // paragraphs and pick up styled-block params. A v101 cache flowed them as inline text.
 // v103: no format change -- bumped so every vertical cache re-paginates once with the
@@ -146,18 +156,46 @@ namespace {
 // bezel inset, so columns move and ruby stays visible.
 // v165: the furigana byte is half the ruby scale when furigana is on (was 1); ruby size
 // sets the ruby length, the column gap and the first-column ruby room.
-constexpr uint8_t VSECTION_FILE_VERSION = 165;
+// v166: page records hold their links, glyphs the id of their link, and a link table sits between the
+// page index and the anchor table. Runs over 170 characters keep their CSS size, font and indent.
+// v167: list items have their marker (a glyph kind of its own) and an indent; text before a nested block
+// and <pre> start their own columns.
+// v168: no format change. text-indent: on the first line of a paragraph only, also in the first paragraph of a
+// chapter and in a styled block. Empty lines (<br/><br/>, a paragraph of &nbsp;) are blank columns.
+// v169: no format change. A table row starts a column and its cells follow each other with a gap; th is bold.
+// Lists follow their start and value attributes.
+// v170: a glyph record's byteOffset field holds the byte offset in its low 20 bits and the low 12 bits of
+// the glyph's text offset above them. Text offsets count as horizontal books count them: no <br>, entities
+// included (also inside <rt>), a gaiji replacement not.
+// v171: no format change. Text after a link in a table cell keeps its leading space.
+// v172: no format change. A bordered block whose text ends at the foot of a page closes its frame there.
+// ID= and HREF= in capitals are read. A source line end is a column break only where white-space keeps it.
+// A Japanese or Chinese list marker is a ListMarker glyph for each character.
+// v173: no format change. Keeps the space after an inline element (<b>word</b> next). Splits class names at
+// any white space. Reads font-weight from the book's CSS. Shows letter and roman list markers. Wraps a list
+// marker longer than the column. Keeps the frame round a Latin run at the end of a bordered block with
+// margin-top. Under white-space: pre-line a source line end is a column end. Reads a plain SVG image href.
+// v174: no format change. font-weight: normal clears bold from CSS, as in horizontal text.
+// v175: no format change. A sideways word or number after text of another size takes the room it is drawn in.
+// v176: no format change. A part of a sideways phrase split over two columns or pages has its own text offset, and a
+// page that starts with one starts there. Text larger than the rest of its column starts the next one.
+// A list marker in a table cell starts below text of another size.
+// A mark at the foot stays clear of the sideways word before it, and a long Latin phrase is cut at a space.
+// v178: no format change. The columns of a page before an image are spread to the foot like those of any other page.
+// A character pulled back over a page break keeps its style, and a gap is measured in the next character's font.
+// v179: a glyph record's byteOffset field holds the byte offset in its low 16 bits and the low 16 bits of the text
+// offset above them. display: none leaves out text and pictures; text offsets still count the text. Of the CSS rules
+// for an element the most specific wins for every property, and text-align: left and border: none clear what a weaker
+// rule set. font-size on <body> and <html> is ignored.
+// v180: no format change. Text hidden by display: none is not counted in text offsets.
+// v181: no format change. CSS rules for nested elements apply, and font sizes are not rounded to 1/32.
+// v182: no format change. A picture is a gaiji when "gaiji" is a word of its own in its class (gaiji, gaiji-line,
+// img_gaiji), as in horizontal text.
+constexpr uint8_t VSECTION_FILE_VERSION = 182;
 // Top bit of an anchor's stored offset: no text lies between the anchor and the next image. An
 // image page adds no visible characters, so it shares its start offset with the text page after
 // it; this is what tells the two apart.
 constexpr uint32_t ANCHOR_BEFORE_IMAGE = 0x80000000u;
-// Same policy as the horizontal parser (ChapterHtmlSlimParser): <span> ids are converter noise
-// (one per Kobo text fragment, thousands per chapter), never link targets; the rest is capped.
-constexpr size_t MAX_ANCHORS_PER_CHAPTER = 1024;
-// 4KB, not 1KB: chapter builds are SD-latency-bound -- the inflate staging write, the
-// staging read-back, and the expat feed each touch the card once per chunk, so quadrupling
-// the chunk quarters the transaction count for ~12KB of transient buffers.
-constexpr size_t PARSE_BUFFER_SIZE = 4096;
 
 using RubyRun = VerticalParsedText::RubyRun;
 
@@ -184,39 +222,23 @@ struct ParagraphSink {
   // The open block, before any of its text, takes these params (a nested element merged in or out).
   virtual void onBlockStyleSet(const VerticalBlockParams& /*params*/) {}
   virtual void onBlockStyleEnd() {}
+  // A link inside the book opens at visibleTextOffset. Returns the id its characters carry
+  // (RubyRun::linkId), 0 when the link is not kept.
+  virtual uint8_t onLinkStart(const char* /*href*/, uint32_t /*visibleTextOffset*/) { return 0; }
+  virtual void onLinkText(const char* /*s*/, int /*len*/) {}
+  virtual void onLinkEnd() {}
 };
 
-struct TextExtractor {
+struct TextExtractor final : ChapterHtmlReader::Handler {
+  ChapterHtmlReader reader{*this, "VSC"};
+
   // Each paragraph is a sequence of RubyRun entries. Unannotated text has
   // empty ruby; annotated text (<ruby>base<rt>reading</rt></ruby>) maps
   // base -> rubyText.
   ParagraphSink* sink = nullptr;
 
-  // Slice deadline for an incremental build (VerticalSection::buildSomeMore): once it passes, the
-  // parser is suspended after the current callback and the slice hands the task back. A 4KB parse
-  // buffer is about half a second of layout, far too coarse a slice for a menu to open within.
-  XML_Parser parser = nullptr;
-  uint32_t sliceDeadlineMs = 0;  // 0: no deadline
-  bool (*yieldNow)() = nullptr;  // input waiting: end the slice now. Polled at most every 2 ms.
-  uint32_t lastYieldPollMs = 0;
-  void yieldIfSliceOver() {
-    if (sliceDeadlineMs == 0 || !parser) return;
-    const uint32_t now = millis();
-    bool stop = static_cast<int32_t>(now - sliceDeadlineMs) >= 0;
-    if (!stop && yieldNow && now - lastYieldPollMs >= 2) {
-      lastYieldPollMs = now;
-      stop = yieldNow();
-    }
-    if (stop) {
-      sliceDeadlineMs = 0;  // one stop per slice; expat ignores a second call anyway
-      XML_StopParser(parser, XML_TRUE);
-    }
-  }
-
   std::vector<RubyRun> currentRuns;
   std::string currentText;
-  int blockDepth = 0;
-  int skipDepth = -1;
 
   // Pathological books put an entire chapter in one <p>/<div>. currentText/currentRuns are the
   // only unbounded-by-markup buffers left in extraction, so force a paragraph split once the
@@ -224,10 +246,10 @@ struct TextExtractor {
   // flushes pages to SD), keeping extraction O(bounded-paragraph) instead of O(chapter). A forced
   // split starts a new column mid-paragraph; harmless compared to the alternative (OOM).
   static constexpr size_t MAX_PARAGRAPH_BYTES = 16 * 1024;
+  static_assert(MAX_PARAGRAPH_BYTES < (1u << 16), "VerticalGlyph::byteOffset holds a place in a run");
 
-  // Styled-block detection: (selector -> vertical layout params) distilled from the CSS cache.
-  // boxOpenedAtDepth is the elementDepth of the styled element while inside one, else -1.
-  const std::vector<CssParser::VerticalBlockRule>* blockStyles = nullptr;
+  // boxOpenedAtDepth is the reader.depth() of the styled element while inside one, else -1.
+  ElementStyles styles{nullptr, true};
   // The text-indent of the block elements open now, innermost last (CSS inherits it). Runs carry it
   // so the layout can indent each paragraph's first column.
   struct IndentLevel {
@@ -237,7 +259,213 @@ struct TextExtractor {
   static constexpr int MAX_INDENT_LEVELS = 16;
   IndentLevel indentLevels[MAX_INDENT_LEVELS] = {};
   int indentCount = 0;
+  bool pastFirstLine = false;  // a <br> or an image ended the paragraph's first line, the only one text-indent moves
+  // The line in progress, from a <br> or the paragraph's start. One without text can be a blank column.
+  bool lineAfterBreak = false;
+  bool lineHasNbsp = false;
+  bool lineHasText = false;
+  bool paragraphHasText = false;
+  void noteText() { lineHasText = paragraphHasText = cellHasText = true; }
+  void startLine(const bool afterBreak) {
+    lineAfterBreak = afterBreak;
+    lineHasNbsp = lineHasText = false;
+  }
+  void addBlankLine() {
+    // The spaces keep their place in the text but are not laid out.
+    for (size_t i = currentText.size(); i > 0 && strchr(" \t\x10\r\n", currentText[i - 1]); i--) {
+      if (currentText[i - 1] == ' ') currentText[i - 1] = '\t';
+    }
+    beginTextRunIfEmpty();
+    currentText.push_back(VerticalParsedText::BLANK_LINE);
+    blankLineBytes++;
+  }
+  // The size that ends a run (see SOFT_FLUSH_BYTES). Blank lines are no text of the book and do not count.
+  size_t blankLineBytes = 0;
+  size_t currentTextBytes() const { return currentText.size() - blankLineBytes + splitBytes; }
+
+  // A table has no grid in vertical text. Each row starts a column and its cells follow each other down
+  // it, with a gap between them; the row's further columns hang one cell lower.
+  TableStructure table;
+  int itemsOutsideTable = 0;  // the list items the table is in
+  bool tableRowOpen = false;
+  bool rowHasCell = false;
+  bool headerCell = false;       // <th>: bold
+  bool cellHasText = false;      // a block that opens its cell starts no column
+  bool rowStartPending = false;  // like a list marker, the marks wait for the row's first text
+  uint8_t gapsPending = 0;       // an empty cell leaves its gap
+  static constexpr uint8_t MAX_GAPS = 3;
+
+  // The size of the text split off by splitRun(). What follows goes on from there, so a split in a table
+  // moves no run end.
+  size_t splitBytes = 0;
+  void splitRun(const bool paragraphEnds) {
+    const size_t bytes = currentText.empty() ? splitBytes : currentTextBytes();
+    if (paragraphEnds) {
+      emitRuns(true);
+    } else {
+      flushCurrentText();
+      // A long row is one paragraph of many runs (see SOFT_FLUSH_RUNS).
+      if (currentRuns.size() >= SOFT_FLUSH_RUNS) emitRuns(false);
+    }
+    splitBytes = bytes;
+  }
+  // A <br> that ends a cell adds no column.
+  void dropTrailingBreaks() {
+    for (size_t i = currentText.size(); i > 0 && strchr(" \t\x10\r\n\v\f", currentText[i - 1]); i--) {
+      if (currentText[i - 1] == VerticalParsedText::LINE_BREAK) currentText[i - 1] = VerticalParsedText::NO_LINE;
+      if (currentText[i - 1] == VerticalParsedText::BLANK_LINE) {
+        currentText.erase(i - 1, 1);
+        blankLineBytes--;
+      }
+    }
+  }
+  // The text before this point and the text after it are in different columns, and no line goes on.
+  void startTablePart() {
+    splitRun(true);
+    midParagraph = false;
+    pastFirstLine = false;
+    startLine(false);
+    paragraphHasText = false;
+    cellHasText = false;
+    gapsPending = 0;
+    rowStartPending = false;
+  }
+  void openTable() {
+    if (!table.isOpen()) {
+      startTablePart();
+      itemsOutsideTable = itemCount;
+    } else {
+      startNestedCell();
+    }
+    table.openTable();
+  }
+  void closeTable() {
+    if (table.depth() == 1) {
+      closeCell();
+      startTablePart();
+      tableRowOpen = false;
+    }
+    table.closeTable();
+  }
+  void openRow() {
+    closeCell();
+    startTablePart();
+    table.openRow();
+    tableRowOpen = rowStartPending = true;
+    rowHasCell = false;
+  }
+  void openCell(const char* name, const char** atts) {
+    if (!tableRowOpen) openRow();
+    closeCell();
+    if (rowHasCell) gapsPending = std::min<uint8_t>(gapsPending + 1, MAX_GAPS);
+    rowHasCell = true;
+    table.openCell(atts);
+    headerCell = TableStructure::isHeaderCell(name);
+    continueRow();
+  }
+  void closeCell() {
+    if (!table.inCell()) return;
+    dropTrailingBreaks();
+    splitRun(false);
+    table.closeCell();
+    headerCell = false;
+  }
+  // The next text goes on in the row's column, whatever blocks the cell before it had.
+  void continueRow() {
+    if (currentRuns.empty()) midParagraph = !rowStartPending;
+    cellHasText = false;
+    pastFirstLine = false;
+    startLine(false);
+    paragraphHasText = false;
+  }
+  // A table in a cell is plain text in order.
+  void startNestedCell() {
+    if (!table.inCell() || !cellHasText) return;
+    splitRun(false);
+    gapsPending = 1;
+    continueRow();
+  }
+  void pushTableMarks(const uint32_t textOffset) {
+    const auto push = [&](const char mark) {
+      RubyRun run;
+      run.baseText.assign(1, mark);
+      run.listRows = currentListRows();
+      run.scale8 = currentScale8();
+      run.visibleTextOffset = textOffset;
+      if (inRuby) rubyElemFirstRun++;
+      appendRun(std::move(run));
+    };
+    if (rowStartPending) push(VerticalParsedText::ROW_START);
+    for (; gapsPending > 0; gapsPending--) push(VerticalParsedText::CELL_GAP);
+    rowStartPending = false;
+  }
+  // The text in currentText is a gaiji's replacement (see RubyRun::textCounted).
+  bool gaijiText = false;
+  // The last character of the run that currentText goes on from, after a link or a gaiji (see joinSourceLines()).
+  char runEnd = '\t';
+  // In a table cell and where white-space is not kept, a source line end is no column: after a Latin word it is a
+  // space. Under pre-line (keepLineEnds) a line end stays a column end and the spaces round it go.
+  void joinSourceLines(const size_t from, const bool keepLineEnds = false) {
+    for (size_t i = from; i < currentText.size(); i++) {
+      const char before = i > 0 ? currentText[i - 1] : runEnd;
+      const bool afterSpace = strchr(keepLineEnds ? " \t\x10\v\f\n" : " \t\x10\v\f", before) != nullptr;
+      char& c = currentText[i];
+      if (keepLineEnds && c == '\n') {
+        for (size_t j = i; j > 0 && (currentText[j - 1] == ' ' || currentText[j - 1] == '\t'); j--) {
+          currentText[j - 1] = '\t';
+        }
+        continue;
+      }
+      if (c == '\n' || c == '\r' || (c == ' ' && afterSpace)) c = before > ' ' && before < 0x7f ? ' ' : '\t';
+    }
+  }
   uint8_t currentIndent() const { return indentCount > 0 ? indentLevels[indentCount - 1].quarters : 0; }
+  // The lists open now and the items in them. An item's marker waits for the item's first text, so it
+  // shares that text's column and page whatever blocks lie between.
+  struct ItemLevel {
+    int depth = 0;
+    uint8_t rows = 0;   // see RubyRun::listRows
+    ListMarker marker;  // none once it is handed on
+  };
+  ListMarkers listMarkers;
+  ItemLevel items[ListMarkers::MAX_NESTING];
+  int itemCount = 0;
+  uint8_t currentListRows() const {
+    const uint8_t rows = itemCount > 0 ? items[itemCount - 1].rows : 0;
+    return tableRowOpen && itemCount == itemsOutsideTable ? rows + 1 : rows;
+  }
+  void openListItem(const std::optional<CssListStyleType> type, const char** atts) {
+    if (itemCount == ListMarkers::MAX_NESTING) return;
+    const ListMarker marker = listMarkers.nextItem(type, parser_rules::attribute(atts, "value"));
+    // Items without a marker keep the text edge of the list, but a nested one still steps in.
+    const int step = marker.visible() ? VerticalParsedText::listMarkerRows(marker) : (itemCount > 0 ? 1 : 0);
+    const auto rows = static_cast<uint8_t>(currentListRows() + step);
+    items[itemCount++] = {reader.depth(), rows, marker};
+  }
+  void closeListItemAt(const int depth) {
+    if (itemCount == 0 || items[itemCount - 1].depth != depth) return;
+    if (items[itemCount - 1].marker.visible()) {  // an empty item
+      pushListMarkers(reader.textOffset());
+      cellHasText = true;
+    }
+    flushParagraph();
+    itemCount--;
+  }
+  void pushListMarkers(const uint32_t textOffset) {
+    for (int i = 0; i < itemCount; i++) {
+      if (i == itemsOutsideTable) pushTableMarks(textOffset);
+      if (!items[i].marker.visible()) continue;
+      RubyRun run;
+      run.marker = items[i].marker;
+      run.listRows = items[i].rows;
+      run.scale8 = currentScale8();
+      run.visibleTextOffset = textOffset;
+      items[i].marker = {};
+      if (inRuby) rubyElemFirstRun++;
+      appendRun(std::move(run));
+    }
+    if (itemCount <= itemsOutsideTable) pushTableMarks(textOffset);
+  }
   int boxOpenedAtDepth = -1;
   // Whether the open styled block has had any text yet. Until it has, styled elements nested in it
   // (EBPAJ wraps a rule in indent divs: start-1em > k-solid-top > start-1em) merge into it.
@@ -254,47 +482,44 @@ struct TextExtractor {
   // See ReaderRenderSpec::generatedRubyHidden; rubyDropped is set for such an open <ruby>.
   bool generatedRubyHidden = false;
   bool rubyDropped = false;
-  bool inRp = false;
+  // The open <a> (its sink id, 0 = none, and its reader.depth()) and the link the ruby base is in.
+  uint8_t linkId = 0;
+  int linkDepth = -1;
+  uint8_t rubyLinkId = 0;
+  // currentText was cut for an inline element or a link only: the text goes on, so its leading space stays.
+  bool textContinues = false;
   std::string rubyBase;
   std::string rubyAnnotation;
 
-  // Position tracking, so a reading position survives a vertical/horizontal switch.
-  //
-  // visibleTextOffset counts codepoints of visible character data in document order, under the
-  // SAME rule the horizontal parser applies (ChapterHtmlSlimParser::characterData): inside
-  // <body>, outside head/style/script/title/rp, entity expansions excluded. Both layouts must
-  // agree character for character -- the number is only useful because it means the same thing
-  // on both sides -- so any change here needs the horizontal counter changed with it.
-  //
-  // <rt> text IS counted (rp is the excluded one), matching isNonVisibleElement().
-  uint32_t visibleTextOffset = 0;
-  // The same without <rt> text and whitespace, for the reader's character count.
-  uint32_t readableTextChars = 0;
-  // Parser byte position of <body>, so the page estimate leaves the head out.
-  uint32_t bodyStartByte = 0;
   // Element ids met in the chapter, with the visible text offset where each element starts.
   std::vector<std::pair<std::string, uint32_t>>* anchors = nullptr;
   // The chapter's TOC targets: recorded whatever their tag and past the cap, as the horizontal
   // parser does -- they are the anchors a jump actually asks for.
-  const std::vector<std::string>* tocAnchors = nullptr;
+  std::vector<std::string> tocAnchors;
   // Anchors (the last N of `anchors`) recorded since the last character that was laid out. If an
   // image comes next, they point at it. Counted rather than compared by offset: dropped inter-tag
-  // whitespace advances visibleTextOffset without putting anything on the page.
+  // whitespace advances reader.textOffset() without putting anything on the page.
   size_t anchorsPending = 0;
-  bool insideBody = false;
   // Offset of the first character of currentText / rubyBase, captured when each goes from
   // empty to non-empty. That is what a RubyRun is stamped with.
   uint32_t currentTextOffset = 0;
   uint32_t rubyBaseOffset = 0;
 
-  // Stamp where a run begins. Synthetic text (entity expansion, <br/>, a gaiji replacement)
-  // occupies no counted source position -- the horizontal parser does not count it either --
-  // so a run it opens is attributed to the position the next real character will take.
-  void beginTextRunIfEmpty() {
-    if (currentText.empty()) currentTextOffset = visibleTextOffset;
+  // Stamp where a run begins: the position of the next character the source counts. A <br/> or a
+  // gaiji replacement adds none.
+  void beginTextRunIfEmpty() { beginTextRunIfEmpty(reader.textOffset()); }
+  void beginTextRunIfEmpty(const uint32_t offset) {
+    if (currentText.empty()) currentTextOffset = offset;
   }
-  void beginRubyBaseIfEmpty() {
-    if (rubyBase.empty()) rubyBaseOffset = visibleTextOffset;
+  void beginRubyBaseIfEmpty(const uint32_t offset) {
+    noteRubyBaseLink();
+    if (rubyBase.empty()) rubyBaseOffset = offset;
+  }
+  void noteRubyBaseLink() {
+    if (rubyBase.empty() || linkId != 0) rubyLinkId = linkId;
+  }
+  void addLinkText(const char* s, const int len) {
+    if (linkId != 0 && sink) sink->onLinkText(s, len);
   }
 
   // Furigana-glossary harvest (owned by the layout sink; see RubyGlossary). Mono-ruby
@@ -304,14 +529,9 @@ struct TextExtractor {
   std::string rubyElemBase;
   std::string rubyElemRuby;
   int rubyElemRunCount = 0;
-  // Runs this <ruby> element added, from currentRuns[rubyElemFirstRun] (jukugo, see endElement).
+  // Runs this <ruby> element added, from currentRuns[rubyElemFirstRun] (jukugo, see closeElement()).
   size_t rubyElemFirstRun = 0;
   size_t rubyElemRuns = 0;
-
-  // Style tracking — each entry records the elementDepth at which
-  // bold/italic was activated. On endElement, if we're leaving that
-  // depth, pop and flush.
-  int elementDepth = 0;
 
   static constexpr int MAX_STYLE_STACK = 8;
   // One inline style's nesting. This existed three times over -- three counters, three arrays,
@@ -331,15 +551,13 @@ struct TextExtractor {
       depth++;
       openedAt[size++] = elementDepth;
     }
-    // endElement decrements elementDepth before asking, so the element that opened the style
-    // sits one level deeper than the value being compared against.
-    bool closesHere(const int elementDepth) const { return size > 0 && openedAt[size - 1] - 1 == elementDepth; }
+    bool closesHere(const int elementDepth) const { return size > 0 && openedAt[size - 1] == elementDepth; }
     void close() {
       depth--;
       size--;
     }
   };
-  StyleStack boldStack;
+  StyleStack boldStack;  // <b>, <strong> and class="bold": bold whatever the CSS says inside
   StyleStack italicStack;
   StyleStack emphasisStack;
 
@@ -350,8 +568,8 @@ struct TextExtractor {
   int fontScaleCount = 0;
   float currentFontScale() const { return fontScaleCount > 0 ? fontScales[fontScaleCount - 1] : 1.0f; }
   void closeFontScaleAt(int depth) {
-    if (fontScaleCount > 0 && fontScaleOpenedAt[fontScaleCount - 1] - 1 == depth) {
-      flushCurrentText();
+    if (fontScaleCount > 0 && fontScaleOpenedAt[fontScaleCount - 1] == depth) {
+      flushCurrentTextInline();
       fontScaleCount--;
     }
   }
@@ -365,106 +583,51 @@ struct TextExtractor {
     return slot == bookfonts::READER_SLOT ? 0 : slot;
   }
   void closeFontSlotAt(int depth) {
-    if (fontSlotCount > 0 && fontSlotOpenedAt[fontSlotCount - 1] - 1 == depth) {
-      flushCurrentText();
+    if (fontSlotCount > 0 && fontSlotOpenedAt[fontSlotCount - 1] == depth) {
+      flushCurrentTextInline();
       fontSlotCount--;
     }
   }
-  // This element's own font-family slot, as resolveFontScale() finds its size; 0 when none sets it.
-  uint8_t resolveFontSlot(const char* name, const char** atts) const {
-    uint8_t slot = 0;
-    if (blockStyles && !blockStyles->empty()) {
-      const uint32_t tagHash = CssParser::blockSelectorHash(name, strlen(name));
-      for (const auto& rule : *blockStyles) {
-        if (rule.style.fontSlot == 0 || (rule.tagHash != 0 && rule.tagHash != tagHash)) continue;
-        if (rule.classHash != 0 && !hasClassHash(atts, rule.classHash)) continue;
-        slot = rule.style.fontSlot;
-      }
+  // CSS font-weight, nested like font-family: whether each scope is bold.
+  bool weights[MAX_STYLE_STACK] = {};
+  int weightOpenedAt[MAX_STYLE_STACK] = {};
+  int weightCount = 0;
+  void closeWeightAt(int depth) {
+    if (weightCount > 0 && weightOpenedAt[weightCount - 1] == depth) {
+      flushCurrentTextInline();
+      weightCount--;
     }
-    CssParser::VerticalBlockStyle own;
-    if (inlineBlockStyle(atts, own) && own.fontSlot != 0) slot = own.fontSlot;
-    return slot;
+  }
+  // CSS white-space, nested like font-family.
+  CssWhiteSpace whiteSpaces[MAX_STYLE_STACK] = {};
+  int whiteSpaceOpenedAt[MAX_STYLE_STACK] = {};
+  int whiteSpaceCount = 0;
+  CssWhiteSpace currentWhiteSpace() const {
+    return whiteSpaceCount > 0 ? whiteSpaces[whiteSpaceCount - 1] : CssWhiteSpace::Normal;
+  }
+  void closeWhiteSpaceAt(int depth) {
+    if (whiteSpaceCount > 0 && whiteSpaceOpenedAt[whiteSpaceCount - 1] == depth) whiteSpaceCount--;
   }
   // The size in eighths of the body, snapped as horizontal text snaps it (fontScaleTagForScale).
   uint8_t currentScale8() const {
     const int32_t tag = fontScaleTagForScale(currentFontScale());
     return tag == 0 ? 8 : static_cast<uint8_t>(-tag / 32);
   }
-  // This element's own font-size: its rules, then its style="" over them. False when none sets it.
-  bool resolveFontScale(const char* name, const char** atts, float& scale, bool& ofParent) const {
-    bool found = false;
-    if (blockStyles && !blockStyles->empty()) {
-      const uint32_t tagHash = CssParser::blockSelectorHash(name, strlen(name));
-      for (const auto& rule : *blockStyles) {
-        if (rule.style.fontScale32 == 0 || (rule.tagHash != 0 && rule.tagHash != tagHash)) continue;
-        if (rule.classHash != 0 && !hasClassHash(atts, rule.classHash)) continue;
-        scale = rule.style.fontScale();
-        ofParent = rule.style.fontScaleOfParent;
-        found = true;
-      }
-    }
-    CssParser::VerticalBlockStyle own;
-    if (inlineBlockStyle(atts, own) && own.fontScale32 != 0) {
-      scale = own.fontScale();
-      ofParent = own.fontScaleOfParent;
-      found = true;
-    }
-    return found;
-  }
-
   bool hasEmphasis() const { return emphasisStack.active(); }
 
-  // Diagnostic: bisects a ~11KB drop seen accumulating within a single furigana-dense paragraph's
-  // SAX processing, too large to be explained by RubyRun/string vector growth alone. Call at the
-  // top of each SAX callback -- logs only on a drop since the last checkpoint, so a normal chapter
-  // stays quiet and only the actual culprit tag/callback prints. Remove once found.
-  uint32_t lastCheckpointMaxAlloc = 0;
-  void checkHeap(const char* phase, const char* tag = "") {
-    const uint32_t now = ESP.getMaxAllocHeap();
-    if (lastCheckpointMaxAlloc != 0 && now + 256 < lastCheckpointMaxAlloc) {
-      LOG_DBG("VSC", "heap drop at %s(%s): %u -> %u", phase, tag, lastCheckpointMaxAlloc, now);
-    }
-    lastCheckpointMaxAlloc = now;
-  }
-
-  static bool isBoldTag(const char* name) { return strcasecmp(name, "b") == 0 || strcasecmp(name, "strong") == 0; }
-  static bool isItalicTag(const char* name) { return strcasecmp(name, "i") == 0 || strcasecmp(name, "em") == 0; }
   uint8_t currentStyle() const {
     uint8_t s = 0;
-    if (boldStack.active()) s |= 1;    // EpdFontFamily::BOLD
+    if (boldStack.active() || (weightCount > 0 && weights[weightCount - 1]) || headerCell) {
+      s |= 1;  // EpdFontFamily::BOLD
+    }
     if (italicStack.active()) s |= 2;  // EpdFontFamily::ITALIC
     return s;
   }
 
-  static bool isSkipTag(const char* name) {
-    return strcasecmp(name, "head") == 0 || strcasecmp(name, "style") == 0 || strcasecmp(name, "script") == 0 ||
-           strcasecmp(name, "title") == 0;
-  }
-
-  // Shared with the horizontal parser and the KOSync resolver: hidden and pagebreak subtrees are
-  // not counted, or vertical offsets would be in different units from the anchors resolved against
-  // them -- and hidden text should not be laid out vertically either.
-  static bool isSkipSubtree(const char** atts) {
-    if (atts == nullptr) return false;
-    for (int i = 0; atts[i]; i += 2) {
-      const char* value = atts[i + 1] ? atts[i + 1] : "";
-      if (VisibleTextUtils::isSkippedSubtreeAttribute(atts[i], value)) return true;
-      if (!atts[i + 1]) break;
-    }
-    return false;
-  }
-
-  // std::move()-ing currentText/currentRuns into the sink hands off their heap buffer and leaves
-  // the local variable at capacity 0 -- so without a reserve() right after, the NEXT run/paragraph
-  // has to regrow from scratch via std::string/vector's own doubling, one malloc+free cycle at a
-  // time. For furigana-dense text (ruby annotations on nearly every kanji, e.g. "kyokasho"-style
-  // textbook readings) that's dozens to hundreds of tiny alloc/free cycles per paragraph -- exactly
-  // the kind of churn that fragments a ~220KB heap. These hints are small requests sized for the
-  // common case (a handful of CJK characters / a handful of runs between markup boundaries), not a
-  // correctness requirement -- an unusually long run still grows normally via doubling.
-  static constexpr size_t TEXT_RESERVE_HINT = 128;  // bytes
-  static constexpr size_t RUBY_RESERVE_HINT = 32;   // bytes
-  static constexpr size_t RUNS_RESERVE_HINT = 16;   // elements
+  // Moving rubyBase/rubyAnnotation into a run hands off their heap buffer, so each is reserved again
+  // right after: with furigana on nearly every kanji, regrowing from scratch would be dozens to hundreds of
+  // tiny alloc/free cycles per paragraph. Sized for the common case; a longer reading still grows normally.
+  static constexpr size_t RUBY_RESERVE_HINT = 32;  // bytes
 
   // Headroom to leave behind a growth here, so serving it never takes the last usable block.
   static constexpr uint32_t GROWTH_MARGIN = 2048;
@@ -491,17 +654,25 @@ struct TextExtractor {
   // furigana-dense chapter reached maxAlloc=2548 and aborted inside flushCurrentText's string
   // copy). Draining to the sink first frees every run's text and needs no allocation, so a tight
   // heap costs one extra paragraph continuation instead of a reboot.
-  void pushRun(RubyRun&& run) {
+  void appendRun(RubyRun&& run) {
     if (currentRuns.size() == currentRuns.capacity() && !canAllocate(currentRuns.capacity() * 2 * sizeof(RubyRun)) &&
         sink && !currentRuns.empty()) {
       sink->onParagraph(currentRuns, midParagraph);
       currentRuns.clear();
       midParagraph = true;
     }
-    run.indentQuarters = currentIndent();
+    currentRuns.push_back(std::move(run));
+  }
+
+  void pushRun(RubyRun&& run) {
+    pushListMarkers(run.visibleTextOffset);
+    run.indentQuarters = pastFirstLine ? 0 : currentIndent();
+    if (run.baseText.find(VerticalParsedText::LINE_BREAK) != std::string::npos) pastFirstLine = true;
     run.scale8 = currentScale8();
     run.fontSlot = currentFontSlot();
-    currentRuns.push_back(std::move(run));
+    run.linkId = inRuby ? rubyLinkId : linkId;
+    run.listRows = currentListRows();
+    appendRun(std::move(run));
   }
 
   // Jukugo ruby (one reading per character of a compound) where one reading is longer than its
@@ -516,7 +687,9 @@ struct TextExtractor {
     bool longer = false;
     for (size_t i = first; i < currentRuns.size(); i++) {
       const RubyRun& r = currentRuns[i];
-      if (r.rubyText.empty() || r.style != currentRuns[first].style) return;
+      if (r.rubyText.empty() || r.style != currentRuns[first].style || r.linkId != currentRuns[first].linkId) {
+        return;
+      }
       if (chars(r.rubyText) > 2 * chars(r.baseText)) longer = true;
     }
     if (!longer) return;
@@ -528,20 +701,38 @@ struct TextExtractor {
     currentRuns.erase(currentRuns.begin() + static_cast<std::ptrdiff_t>(first + 1), currentRuns.end());
   }
 
+  // Closes the run where an inline element or a link starts or ends. The text goes on, as if the element were
+  // not there: only a block drops the white space before its text.
+  void flushCurrentTextInline(const bool atLink = false) {
+    const bool continues = !currentText.empty() || splitBytes > 0 || textContinues;
+    const char end = currentText.empty() ? runEnd : currentText.back();
+    flushCurrentText();
+    // Each link leaves runs behind without currentText ever growing (see SOFT_FLUSH_RUNS).
+    if (atLink && currentRuns.size() >= SOFT_FLUSH_RUNS) emitRuns(false);
+    textContinues = continues;
+    if (continues) runEnd = end;
+  }
+  void flushCurrentTextAtLink() { flushCurrentTextInline(true); }
+
   void flushCurrentText() {
+    textContinues = false;
+    splitBytes = 0;
+    runEnd = '\t';
+    const bool counted = !gaijiText;
+    gaijiText = false;
     if (currentText.empty()) return;
+    blankLineBytes = 0;
     // COPY, don't move, while the heap allows it: moving handed currentText's grown buffer to a
-    // transient RubyRun and restarted this one at TEXT_RESERVE_HINT, so every paragraph re-grew it
+    // transient RubyRun and restarted this one empty, so every paragraph re-grew it
     // by doubling (alloc-copy-free per step, hundreds of times per chapter) -- the main planter of
     // the persistent fragments that shredded maxAlloc on long single-file books. The copy is a
     // transient that coalesces back; currentText's capacity then lives for the whole build. Under
     // pressure a move is the only safe option: it allocates nothing at all.
-    if (canAllocate(currentText.size() + 1)) {
-      pushRun(RubyRun{currentText, {}, currentStyle(), hasEmphasis(), currentTextOffset});
-      currentText.clear();
-      return;
-    }
-    pushRun(RubyRun{std::move(currentText), {}, currentStyle(), hasEmphasis(), currentTextOffset});
+    RubyRun run = canAllocate(currentText.size() + 1)
+                      ? RubyRun{currentText, {}, currentStyle(), hasEmphasis(), currentTextOffset}
+                      : RubyRun{std::move(currentText), {}, currentStyle(), hasEmphasis(), currentTextOffset};
+    run.textCounted = counted;
+    pushRun(std::move(run));
     currentText.clear();
   }
 
@@ -603,7 +794,7 @@ struct TextExtractor {
                 static_cast<unsigned>(currentRuns.size()), static_cast<unsigned>(totalBytes), ESP.getMaxAllocHeap());
         // By reference: onParagraph moves the individual runs' strings out and clear()s the
         // vector, handing its capacity back -- currentRuns keeps one stable buffer for the
-        // whole build instead of re-growing from RUNS_RESERVE_HINT every paragraph.
+        // whole build instead of re-growing it every paragraph.
         sink->onParagraph(currentRuns, midParagraph);
         LOG_DBG("VSC", "flushParagraph: maxAlloc=%u after onParagraph", ESP.getMaxAllocHeap());
       }
@@ -614,559 +805,505 @@ struct TextExtractor {
     }
   }
 
-  void flushParagraph() { emitRuns(true); }
-
-  static bool isBlockTag(const char* name) {
-    static constexpr const char* blockTags[] = {"p",       "div",     "h1",    "h2",     "h3",
-                                                "h4",      "h5",      "h6",    "li",     "blockquote",
-                                                "section", "article", "aside", "figure", "figcaption"};
-    for (const auto* tag : blockTags) {
-      if (strcasecmp(name, tag) == 0) return true;
-    }
-    return false;
-  }
-
-  // Merge every matching styled-block entry for this element into params. Supports the selector
-  // forms the CSS map stores: "tag", ".class", "tag.class" (case-insensitive, class-attr token
-  // match). Returns true if anything matched.
-  bool resolveBlockStyle(const char* name, const char** atts, VerticalBlockParams& params) const {
-    bool matched = false;
-    if (blockStyles && !blockStyles->empty()) matched = resolveRules(name, atts, params);
-    // The element's own style="" goes over its rules.
-    CssParser::VerticalBlockStyle own;
-    if (inlineBlockStyle(atts, own) && own.any()) {
-      matched = true;
-      applyBlockStyle(own, params);
-    }
-    return matched;
-  }
-
-  bool resolveRules(const char* name, const char** atts, VerticalBlockParams& params) const {
-    // The element's tag and class tokens, hashed once; rules match on the same hashes.
-    const uint32_t tagHash = CssParser::blockSelectorHash(name, strlen(name));
-    constexpr int MAX_CLASSES = 16;
-    uint32_t classHashes[MAX_CLASSES];
-    int classCount = 0;
-    for (int i = 0; atts && atts[i]; i += 2) {
-      if (strcasecmp(atts[i], "class") != 0 || !atts[i + 1]) continue;
-      const char* val = atts[i + 1];
-      while (*val && classCount < MAX_CLASSES) {
-        while (*val == ' ') val++;
-        const char* start = val;
-        while (*val && *val != ' ') val++;
-        if (val > start) classHashes[classCount++] = CssParser::blockSelectorHash(start, val - start);
-      }
-    }
-    bool matched = false;
-    for (const auto& rule : *blockStyles) {
-      if (rule.tagHash != 0 && rule.tagHash != tagHash) continue;
-      if (rule.classHash != 0 &&
-          std::find(classHashes, classHashes + classCount, rule.classHash) == classHashes + classCount) {
-        continue;
-      }
-      matched = true;
-      applyBlockStyle(rule.style, params);
-    }
-    return matched;
-  }
-
-  static void applyBlockStyle(const CssParser::VerticalBlockStyle& vs, VerticalBlockParams& params) {
-    if (vs.startEm > 0) params.startEm = vs.startEm;
-    if (vs.beforeEm > 0) params.beforeEm = vs.beforeEm;
-    if (vs.afterEm > 0) params.afterEm = vs.afterEm;
-    if (vs.hangEm > 0) params.hangEm = vs.hangEm;
-    if (vs.alignCenter || vs.alignEnd) {  // a later text-align replaces the earlier one
-      params.alignCenter = vs.alignCenter;
-      params.alignEnd = vs.alignEnd;
-    }
-    if (vs.blockAlign == CssParser::VERTICAL_BLOCK_CENTER) params.blockAlign = VerticalBlockParams::BlockAlign::Center;
-    if (vs.blockAlign == CssParser::VERTICAL_BLOCK_END) params.blockAlign = VerticalBlockParams::BlockAlign::End;
-    if (vs.borderEdges != 0) params.borderEdges = vs.borderEdges;
-  }
-
-  // The element's style="" attribute, as the vertical engine reads styles. False without one.
-  static bool inlineBlockStyle(const char** atts, CssParser::VerticalBlockStyle& out) {
-    for (int i = 0; atts && atts[i]; i += 2) {
-      if (strcasecmp(atts[i], "style") != 0 || !atts[i + 1] || !*atts[i + 1]) continue;
-      out = CssParser::verticalBlockStyleOf(CssParser::parseInlineStyle(atts[i + 1]));
-      return true;
-    }
-    return false;
-  }
-
-  // This element's own text-indent, in quarter ems (capped at the 7 bits a character carries). False
-  // when no rule sets it, so it inherits its parent's.
-  bool resolveIndent(const char* name, const char** atts, uint8_t& quarters) const {
-    const auto toQuarters = [](const float em) { return static_cast<uint8_t>(std::min(127.0f, em * 4 + 0.5f)); };
-    // The element's own style="" wins over its rules.
-    CssParser::VerticalBlockStyle own;
-    if (inlineBlockStyle(atts, own) && own.indentEm >= 0) {
-      quarters = toQuarters(own.indentEm);
-      return true;
-    }
-    if (!blockStyles || blockStyles->empty()) return false;
-    const uint32_t tagHash = CssParser::blockSelectorHash(name, strlen(name));
-    bool found = false;
-    for (const auto& rule : *blockStyles) {
-      if (rule.style.indentEm < 0 || (rule.tagHash != 0 && rule.tagHash != tagHash)) continue;
-      if (rule.classHash != 0 && !hasClassHash(atts, rule.classHash)) continue;
-      quarters = toQuarters(rule.style.indentEm);
-      found = true;
-    }
-    return found;
-  }
-
-  static bool hasClassHash(const char** atts, const uint32_t hash) {
-    for (int i = 0; atts && atts[i]; i += 2) {
-      if (strcasecmp(atts[i], "class") != 0 || !atts[i + 1]) continue;
-      const char* val = atts[i + 1];
-      while (*val) {
-        while (*val == ' ') val++;
-        const char* start = val;
-        while (*val && *val != ' ') val++;
-        if (val > start && CssParser::blockSelectorHash(start, val - start) == hash) return true;
-      }
-    }
-    return false;
-  }
-
-  static bool hasClass(const char** atts, const char* cls) {
-    if (!atts) return false;
-    for (int i = 0; atts[i]; i += 2) {
-      if (strcasecmp(atts[i], "class") == 0 && atts[i + 1]) {
-        const char* val = atts[i + 1];
-        const size_t clsLen = strlen(cls);
-        while (*val) {
-          while (*val == ' ') val++;
-          if (strncasecmp(val, cls, clsLen) == 0 && (val[clsLen] == ' ' || val[clsLen] == '\0')) return true;
-          while (*val && *val != ' ') val++;
-        }
-      }
-    }
-    return false;
-  }
-
-  static void XMLCALL startElement(void* userData, const char* name, const char** atts) {
-    auto* self = static_cast<TextExtractor*>(userData);
-    self->checkHeap("startElement", name);
-    self->yieldIfSliceOver();
-    self->elementDepth++;
-    if (self->skipDepth >= 0) {
-      self->skipDepth++;
+  void flushParagraph() {
+    if (table.isOpen()) {
+      if (table.inCell()) dropTrailingBreaks();
+      emitRuns(true);
+      midParagraph = table.inCell() && !cellHasText && !rowStartPending;
+      pastFirstLine = false;
+      startLine(false);
+      paragraphHasText = false;
       return;
     }
-    if (isSkipTag(name) || isSkipSubtree(atts)) {
-      // Before the insideBody flag: a hidden <body> stays outside it, or the skipDepth path in
-      // endElement() would return before the body reset and count trailing text as visible.
-      self->skipDepth = 1;
-      return;
+    // A paragraph of &nbsp; or of a lone <br>; a <br> after the paragraph's last text adds nothing.
+    if (!lineHasText && (lineHasNbsp || (lineAfterBreak && !paragraphHasText))) addBlankLine();
+    emitRuns(true);
+    pastFirstLine = false;
+    startLine(false);
+    paragraphHasText = false;
+  }
+
+  // An element with a block style starts or ends. An inline one is set as a block, but the paragraph
+  // around it goes on.
+  void flushStyledElement(const char* name) {
+    // Blocks that start a paragraph only when they have a style of their own (see BLOCK_TAGS).
+    constexpr const char* STYLED_BLOCK_TAGS[] = {"dl", "dt",   "dd",     "table",  "tr",  "td",
+                                                 "th", "main", "header", "footer", "nav", "center"};
+    if (parser_rules::isVerticalBlockTag(name) ||
+        std::any_of(std::begin(STYLED_BLOCK_TAGS), std::end(STYLED_BLOCK_TAGS),
+                    [name](const char* tag) { return strcasecmp(name, tag) == 0; })) {
+      flushParagraph();
+    } else {
+      emitRuns(true);
     }
-    if (strcasecmp(name, "body") == 0) {
-      self->insideBody = true;
-      const XML_Index at = XML_GetCurrentByteIndex(self->parser);
-      if (at > 0) self->bodyStartByte = static_cast<uint32_t>(at);
+  }
+
+  // Not inlined, so the CssStyle takes stack only while this runs.
+  [[gnu::noinline]] VerticalBlockStyle styleOf(const char* name, const char** atts) const {
+    const auto textOf = [&](const char* attribute) {
+      const char* value = parser_rules::attribute(atts, attribute);
+      return value ? std::string_view(value) : std::string_view();
+    };
+    return VerticalBlockStyle::of(styles.resolve(name, textOf("class"), textOf("style")));
+  }
+
+  // The layout params of an element with this style.
+  static VerticalBlockParams blockParamsOf(const VerticalBlockStyle& style) {
+    VerticalBlockParams params;
+    params.startEm = style.startEm;
+    params.beforeEm = style.beforeEm;
+    params.afterEm = style.afterEm;
+    params.hangEm = std::max(0.0f, -style.indentEm.value_or(0.0f));
+    params.alignCenter = style.alignCenter;
+    params.alignEnd = style.alignEnd;
+    switch (style.blockAlign) {
+      case VerticalBlockStyle::BlockAlign::None:
+        break;
+      case VerticalBlockStyle::BlockAlign::Center:
+        params.blockAlign = VerticalBlockParams::BlockAlign::Center;
+        break;
+      case VerticalBlockStyle::BlockAlign::End:
+        params.blockAlign = VerticalBlockParams::BlockAlign::End;
+        break;
     }
-    if (self->anchors) {
-      const bool general = strcasecmp(name, "span") != 0 && self->anchors->size() < MAX_ANCHORS_PER_CHAPTER;
-      const bool hasToc = self->tocAnchors && !self->tocAnchors->empty();
-      if (general || hasToc) {
-        for (int i = 0; atts[i]; i += 2) {
-          if (strcmp(atts[i], "id") != 0 || atts[i + 1][0] == '\0') continue;
-          if (general ||
-              std::find(self->tocAnchors->begin(), self->tocAnchors->end(), atts[i + 1]) != self->tocAnchors->end()) {
-            self->anchors->emplace_back(atts[i + 1], self->visibleTextOffset);
-            self->anchorsPending++;
-          }
-          break;
-        }
-      }
+    params.borderEdges = style.borderEdges;
+    return params;
+  }
+
+  // Records the element's id as a link target.
+  void noteAnchor(const char* name, const char** atts) {
+    const char* id = anchors ? parser_rules::attribute(atts, "id") : nullptr;
+    if (!id || id[0] == '\0') return;
+    if (parser_rules::keepsAnchor(name, id, anchors->size(), tocAnchors)) {
+      anchors->emplace_back(id, reader.textOffset());
+      anchorsPending++;
     }
-    if (self->boxOpenedAtDepth >= 0 && !self->boxHasText) {
-      VerticalBlockParams params;
-      if (self->resolveBlockStyle(name, atts, params) && params.any()) {
+  }
+
+  // The ruby base so far has no reading: a hidden <rt>, or none.
+  void pushBareRubyBase() {
+    if (rubyBase.empty()) return;
+    pushRun(RubyRun{std::move(rubyBase), {}, currentStyle(), hasEmphasis(), rubyBaseOffset});
+    rubyBase.clear();
+    rubyBase.reserve(RUBY_RESERVE_HINT);
+  }
+
+  // A link to a part that is left out leads to the text after it.
+  void passElement(const char* name, const char** atts, const bool insideLeftOut) override {
+    if (!insideLeftOut) styles.open(name);  // closeElement() closes it
+    if (reader.insideBody()) noteAnchor(name, atts);
+  }
+
+  bool openElement(const char* name, const char** atts) override {
+    styles.open(name);
+    if (const char* classes = parser_rules::attribute(atts, "class")) styles.setClasses(classes);
+    const VerticalBlockStyle style = styleOf(name, atts);
+    noteAnchor(name, atts);
+    if (style.hidden || parser_rules::attribute(atts, "hidden")) {
+      if (inRuby && strcasecmp(name, "rt") == 0) pushBareRubyBase();
+      return false;
+    }
+    if (boxOpenedAtDepth >= 0 && !boxHasText) {
+      const VerticalBlockParams params = blockParamsOf(style);
+      // text-align: left clears the centring of the block around it. The block goes on after this element in a new
+      // part, so not where that would cut a frame in two or repeat a gap.
+      const bool clearsAlign = style.alignSet && (openParams.alignCenter || openParams.alignEnd) &&
+                               openParams.borderEdges == 0 && openParams.afterEm == 0;
+      if (params.any() || clearsAlign) {
         LOG_DBG("VSC", "styled block merge: <%s> start=%.1f hang=%.1f edges=0x%X", name, params.startEm, params.hangEm,
                 params.borderEdges);
-        if (self->mergedAtDepth < 0) {
-          self->preMergeParams = self->openParams;
-          self->mergedAtDepth = self->elementDepth;
+        if (mergedAtDepth < 0) {
+          preMergeParams = openParams;
+          mergedAtDepth = reader.depth();
         }
-        mergeBlockParams(self->openParams, params);
-        if (self->sink) self->sink->onBlockStyleSet(self->openParams);
+        if (clearsAlign) openParams.alignCenter = openParams.alignEnd = false;
+        mergeBlockParams(openParams, params);
+        if (sink && !table.isOpen()) sink->onBlockStyleSet(openParams);
       }
-    } else if (self->boxOpenedAtDepth < 0) {
-      VerticalBlockParams params;
-      if (self->resolveBlockStyle(name, atts, params) && params.any()) {
-        self->flushParagraph();
+    } else if (boxOpenedAtDepth < 0) {
+      const VerticalBlockParams params = blockParamsOf(style);
+      if (params.any()) {
+        flushStyledElement(name);
         LOG_DBG(
             "VSC",
             "styled block open: <%s> start=%.1f hang=%.1f before=%.1f after=%.1f center=%d end=%d block=%d edges=0x%X",
             name, params.startEm, params.hangEm, params.beforeEm, params.afterEm, params.alignCenter, params.alignEnd,
             static_cast<int>(params.blockAlign), params.borderEdges);
-        if (self->sink) self->sink->onBlockStyleStart(params);
-        self->boxOpenedAtDepth = self->elementDepth;
-        self->boxHasText = false;
-        self->openParams = params;
-        self->mergedAtDepth = -1;
+        if (sink && !table.isOpen()) sink->onBlockStyleStart(params);
+        boxOpenedAtDepth = reader.depth();
+        boxHasText = false;
+        openParams = params;
+        mergedAtDepth = -1;
       }
     }
-    if (isBlockTag(name)) {
-      if (self->blockDepth == 0) {
-        self->flushParagraph();
+    if (TableStructure::isTable(name)) {
+      openTable();
+    } else if (table.depth() == 1 && TableStructure::isRow(name)) {
+      openRow();
+    } else if (table.depth() == 1 && TableStructure::isCell(name)) {
+      openCell(name, atts);
+    } else if (table.isOpen() && TableStructure::isPart(name)) {
+      startNestedCell();
+    }
+    if (parser_rules::isVerticalBlockTag(name)) {
+      flushParagraph();
+      const bool ordered = strcasecmp(name, "ol") == 0;
+      if (ordered || strcasecmp(name, "ul") == 0) {
+        listMarkers.open(reader.depth(), ordered, style.listType, parser_rules::attribute(atts, "start"));
+      } else if (strcasecmp(name, "li") == 0) {
+        openListItem(style.listType, atts);
       }
-      self->blockDepth++;
-      uint8_t quarters = 0;
-      if (self->indentCount < MAX_INDENT_LEVELS && self->resolveIndent(name, atts, quarters)) {
+      // Without a text-indent of its own the element keeps its parent's.
+      if (indentCount < MAX_INDENT_LEVELS && style.indentEm) {
+        // In quarter ems, capped at the 7 bits a character carries.
+        const auto quarters = static_cast<uint8_t>(std::clamp(*style.indentEm * 4 + 0.5f, 0.0f, 127.0f));
         // Text before it keeps the indent it was written under.
-        if (quarters != self->currentIndent()) self->flushCurrentText();
-        self->indentLevels[self->indentCount++] = {self->elementDepth, quarters};
+        if (quarters != currentIndent()) flushCurrentText();
+        indentLevels[indentCount++] = {reader.depth(), quarters};
       }
     }
     if (strcasecmp(name, "ruby") == 0) {
-      self->flushCurrentText();
-      self->inRuby = true;
-      self->rubyDropped = self->generatedRubyHidden && ruby::hasGeneratedClass(atts);
-      self->rubyBase.clear();
-      self->rubyBase.reserve(RUBY_RESERVE_HINT);
-      self->rubyAnnotation.clear();
-      self->rubyAnnotation.reserve(RUBY_RESERVE_HINT);
-      self->rubyElemBase.clear();
-      self->rubyElemRuby.clear();
-      self->rubyElemRunCount = 0;
-      self->rubyElemFirstRun = self->currentRuns.size();
-      self->rubyElemRuns = 0;
+      flushCurrentText();
+      inRuby = true;
+      rubyDropped = generatedRubyHidden && parser_rules::hasClass(atts, ruby::GENERATED_CLASS);
+      rubyBase.clear();
+      rubyBase.reserve(RUBY_RESERVE_HINT);
+      rubyAnnotation.clear();
+      rubyAnnotation.reserve(RUBY_RESERVE_HINT);
+      rubyElemBase.clear();
+      rubyElemRuby.clear();
+      rubyElemRunCount = 0;
+      rubyElemFirstRun = currentRuns.size();
+      rubyElemRuns = 0;
     } else if (strcasecmp(name, "rt") == 0) {
-      self->inRt = true;
-      self->rubyAnnotation.clear();
-      self->rubyAnnotation.reserve(RUBY_RESERVE_HINT);
-    } else if (strcasecmp(name, "rp") == 0) {
-      self->inRp = true;
+      inRt = true;
+      rubyAnnotation.clear();
+      rubyAnnotation.reserve(RUBY_RESERVE_HINT);
     }
-    {
-      float scale = 0;
-      bool ofParent = false;
-      // Annotation size is fixed relative to its base, so <rt>/<rp> sizes are ignored.
-      if (!self->inRt && !self->inRp && self->fontScaleCount < MAX_STYLE_STACK &&
-          self->resolveFontScale(name, atts, scale, ofParent)) {
-        // Before the change, so the run built so far keeps the OLD size.
-        self->flushCurrentText();
-        self->fontScales[self->fontScaleCount] = ofParent ? self->currentFontScale() * scale : scale;
-        self->fontScaleOpenedAt[self->fontScaleCount] = self->elementDepth;
-        self->fontScaleCount++;
-      }
-      if (!self->inRt && !self->inRp && self->fontSlotCount < MAX_STYLE_STACK) {
-        const uint8_t slot = self->resolveFontSlot(name, atts);
-        if (slot != 0) {
-          self->flushCurrentText();
-          self->fontSlots[self->fontSlotCount] = slot;
-          self->fontSlotOpenedAt[self->fontSlotCount] = self->elementDepth;
-          self->fontSlotCount++;
-        }
+    // Annotation size is fixed relative to its base, so <rt> styles are ignored.
+    if (!inRt && fontScaleCount < MAX_STYLE_STACK && style.fontScale > 0) {
+      // Before the change, so the run built so far keeps the OLD size.
+      flushCurrentTextInline();
+      fontScales[fontScaleCount] = style.fontScaleOfParent ? currentFontScale() * style.fontScale : style.fontScale;
+      fontScaleOpenedAt[fontScaleCount] = reader.depth();
+      fontScaleCount++;
+    }
+    // A <pre> keeps the spaces unless a rule says otherwise.
+    std::optional<CssWhiteSpace> whiteSpace = style.whiteSpace;
+    if (!whiteSpace && strcasecmp(name, "pre") == 0) whiteSpace = CssWhiteSpace::Pre;
+    if (!inRt && whiteSpaceCount < MAX_STYLE_STACK && whiteSpace) {
+      whiteSpaces[whiteSpaceCount] = *whiteSpace;
+      whiteSpaceOpenedAt[whiteSpaceCount] = reader.depth();
+      whiteSpaceCount++;
+    }
+    if (!inRt && fontSlotCount < MAX_STYLE_STACK && style.fontSlot != 0) {
+      flushCurrentTextInline();
+      fontSlots[fontSlotCount] = style.fontSlot;
+      fontSlotOpenedAt[fontSlotCount] = reader.depth();
+      fontSlotCount++;
+    }
+    if (linkDepth < 0 && strcasecmp(name, "a") == 0 && sink) {
+      const char* href = parser_rules::attribute(atts, "href");
+      if (epub_link::isInternal(href)) {
+        flushCurrentTextAtLink();
+        linkId = sink->onLinkStart(href, reader.textOffset());
+        linkDepth = reader.depth();
       }
     }
-    if (isBoldTag(name) || hasClass(atts, "bold")) {
-      if (self->boldStack.canOpen()) {
+    if (!inRt && weightCount < MAX_STYLE_STACK) {
+      if (style.bold) {
+        // Before the change, so the run built so far keeps the OLD weight.
+        flushCurrentTextInline();
+        weights[weightCount] = *style.bold;
+        weightOpenedAt[weightCount] = reader.depth();
+        weightCount++;
+      }
+    }
+    if (parser_rules::isTagIn(name, parser_rules::BOLD_TAGS) || parser_rules::hasClass(atts, "bold")) {
+      if (boldStack.canOpen()) {
         // Before the change, so the run built so far is closed under the OLD style. A full
         // stack changes nothing, so it must not split the run either.
-        self->flushCurrentText();
-        self->boldStack.open(self->elementDepth);
+        flushCurrentTextInline();
+        boldStack.open(reader.depth());
       }
     }
-    if (isItalicTag(name) || hasClass(atts, "italic")) {
-      if (self->italicStack.canOpen()) {
+    if (parser_rules::isTagIn(name, parser_rules::ITALIC_TAGS) || parser_rules::hasClass(atts, "italic")) {
+      if (italicStack.canOpen()) {
         // Before the change, so the run built so far is closed under the OLD style. A full
         // stack changes nothing, so it must not split the run either.
-        self->flushCurrentText();
-        self->italicStack.open(self->elementDepth);
+        flushCurrentTextInline();
+        italicStack.open(reader.depth());
       }
     }
-    if (hasClass(atts, "em-sesame") || hasClass(atts, "em-dot") || hasClass(atts, "em-circle") ||
-        hasClass(atts, "em-sesame-open") || hasClass(atts, "em-dot-open") || hasClass(atts, "em-circle-open") ||
-        hasClass(atts, "em-triangle") || hasClass(atts, "em-double-circle")) {
-      if (self->emphasisStack.canOpen()) {
+    constexpr const char* EMPHASIS_CLASSES[] = {"em-sesame",   "em-dot",         "em-circle",   "em-sesame-open",
+                                                "em-dot-open", "em-circle-open", "em-triangle", "em-double-circle"};
+    if (std::any_of(std::begin(EMPHASIS_CLASSES), std::end(EMPHASIS_CLASSES),
+                    [atts](const char* cls) { return parser_rules::hasClass(atts, cls); })) {
+      if (emphasisStack.canOpen()) {
         // Before the change, so the run built so far is closed under the OLD style. A full
         // stack changes nothing, so it must not split the run either.
-        self->flushCurrentText();
-        self->emphasisStack.open(self->elementDepth);
+        flushCurrentTextInline();
+        emphasisStack.open(reader.depth());
       }
     }
-    if (strcasecmp(name, "img") == 0 || strcasecmp(name, "image") == 0) {
-      const char* src = nullptr;
-      const char* alt = nullptr;
-      if (atts) {
-        for (int i = 0; atts[i]; i += 2) {
-          if (strcasecmp(atts[i], "src") == 0 || strcasecmp(atts[i], "xlink:href") == 0) {
-            if (!src) src = atts[i + 1];
-          } else if (strcasecmp(atts[i], "alt") == 0) {
-            alt = atts[i + 1];
-          }
-        }
-      }
-      if (hasClass(atts, "gaiji")) {
+    if (parser_rules::isTagIn(name, parser_rules::IMAGE_TAGS)) {
+      const char* src = parser_rules::imageSource(atts);
+      const char* alt = parser_rules::attribute(atts, "alt");
+      if (parser_rules::isGaiji(atts)) {
         // Gaiji: a tiny inline image standing in for a rare glyph mid-sentence.
         // Routing it through onImage would split the paragraph and insert a
         // near-empty full image page per gaiji; keep the text flowing with
-        // replacement text instead (alt / filename codepoint / geta mark).
-        self->beginTextRunIfEmpty();
-        self->anchorsPending = 0;
-        self->currentText += gaijiReplacementText(src ? src : "", alt ? alt : "");
+        // replacement text instead (alt / filename codepoint / geta mark). The replacement is not the
+        // book's text and takes no text offset, so it is a run of its own.
+        flushCurrentTextAtLink();
+        gaijiText = true;
+        beginTextRunIfEmpty();
+        anchorsPending = 0;
+        const std::string replacement = gaijiReplacementText(src ? src : "", alt ? alt : "");
+        addLinkText(replacement.data(), static_cast<int>(replacement.size()));
+        currentText += replacement;
+        noteText();
+        flushCurrentTextAtLink();
       } else if (src && src[0] != '\0') {
         // Complete the paragraph built so far, then emit the image in document order. (For the
         // rare mid-paragraph image this places the partial text before the image, where the old
         // accumulate-then-interleave code placed the image before the whole paragraph; identical
         // for the usual block-level images.)
-        self->flushParagraph();
-        if (self->anchors) {
+        rowStartPending = false;
+        gapsPending = 0;
+        pushListMarkers(reader.textOffset());
+        lineHasNbsp = false;  // the image fills the line
+        flushParagraph();
+        pastFirstLine = true;  // what follows in this paragraph is not its first line
+        noteText();
+        if (anchors) {
           // Every anchor recorded since the last laid-out character points at this image. Stamp it
           // with the image's own offset, which is what its page starts at.
-          const size_t total = self->anchors->size();
-          for (size_t i = total - std::min(self->anchorsPending, total); i < total; i++) {
-            (*self->anchors)[i].second = self->visibleTextOffset | ANCHOR_BEFORE_IMAGE;
+          const size_t total = anchors->size();
+          for (size_t i = total - std::min(anchorsPending, total); i < total; i++) {
+            (*anchors)[i].second = reader.textOffset() | ANCHOR_BEFORE_IMAGE;
           }
         }
-        self->anchorsPending = 0;
-        if (self->sink) self->sink->onImage(std::string(src), self->visibleTextOffset);
+        anchorsPending = 0;
+        if (sink) sink->onImage(std::string(src), reader.textOffset());
       }
     }
-    if (strcasecmp(name, "br") == 0 || strcasecmp(name, "br/") == 0) {
-      if (!self->inRuby) {
-        self->anchorsPending = 0;  // a blank line is laid out
-        self->beginTextRunIfEmpty();
-        self->currentText.push_back('\n');
+    if (strcasecmp(name, "br") == 0) {
+      if (!inRuby) {
+        anchorsPending = 0;  // a blank line is laid out
+        beginTextRunIfEmpty();
+        if (table.inCell() && !cellHasText) {
+          currentText.push_back(VerticalParsedText::NO_LINE);  // the cell has no line to end
+          return true;
+        }
+        if (!lineHasText && (lineAfterBreak || lineHasNbsp)) addBlankLine();
+        startLine(true);
+        currentText.push_back(VerticalParsedText::LINE_BREAK);
       }
     }
+    return true;
   }
 
-  static void XMLCALL endElement(void* userData, const char* name) {
-    auto* self = static_cast<TextExtractor*>(userData);
-    self->checkHeap("endElement", name);
-    self->yieldIfSliceOver();
-    self->elementDepth--;
-    if (self->skipDepth > 0) {
-      self->skipDepth--;
-      if (self->skipDepth == 0) self->skipDepth = -1;
-      return;
+  void closeElement(const char* name, const bool leftOut) override {
+    styles.close();
+    if (leftOut) return;
+    const bool inTable = table.isOpen();
+    if (table.depth() == 1 && TableStructure::isCell(name)) {
+      closeCell();
+    } else if (table.depth() == 1 && TableStructure::isRow(name)) {
+      closeCell();
+      startTablePart();
+      tableRowOpen = false;
+    } else if (inTable && TableStructure::isTable(name)) {
+      closeTable();
     }
-    // Mirrors the set in startElement, and ChapterHtmlSlimParser's own reset. Anything after
-    // </body> occupies no visible position, and the two counters only mean the same thing while
-    // they agree on where the body ends.
-    if (strcasecmp(name, "body") == 0) self->insideBody = false;
-    if (self->mergedAtDepth >= 0 && self->elementDepth == self->mergedAtDepth - 1) {
+    // The styles of rows, cells and blocks in them are not laid out; the table's own is.
+    const bool showBlockStyle = !inTable || !table.isOpen();
+    if (mergedAtDepth >= 0 && reader.depth() == mergedAtDepth) {
       // The merged element closes: what follows belongs to the outer element alone.
-      self->mergedAtDepth = -1;
-      self->openParams = self->preMergeParams;
-      if (self->boxHasText) {
-        self->flushParagraph();
-        VerticalBlockParams rest = self->preMergeParams;
+      mergedAtDepth = -1;
+      openParams = preMergeParams;
+      if (boxHasText) {
+        flushStyledElement(name);
+        VerticalBlockParams rest = preMergeParams;
         rest.beforeEm = 0;  // the same element continuing, not a new block to set apart
-        if (self->sink) {
-          self->sink->onBlockStyleEnd();
-          self->sink->onBlockStyleStart(rest);
+        if (sink && showBlockStyle) {
+          sink->onBlockStyleEnd();
+          sink->onBlockStyleStart(rest);
         }
-        self->boxHasText = false;
-      } else if (self->sink) {
-        self->sink->onBlockStyleSet(self->openParams);
+        boxHasText = false;
+      } else if (sink && showBlockStyle) {
+        sink->onBlockStyleSet(openParams);
       }
     }
-    if (self->boxOpenedAtDepth >= 0 && self->elementDepth == self->boxOpenedAtDepth - 1) {
-      self->flushParagraph();
-      if (self->sink) self->sink->onBlockStyleEnd();
-      self->boxOpenedAtDepth = -1;
-      self->mergedAtDepth = -1;
-    }
-    if (strcasecmp(name, "rp") == 0) {
-      self->inRp = false;
-      return;
+    if (boxOpenedAtDepth >= 0 && reader.depth() == boxOpenedAtDepth) {
+      flushStyledElement(name);
+      if (sink && showBlockStyle) sink->onBlockStyleEnd();
+      boxOpenedAtDepth = -1;
+      mergedAtDepth = -1;
     }
     if (strcasecmp(name, "rt") == 0) {
-      self->inRt = false;
+      inRt = false;
       // Emit a RubyRun for the base text accumulated so far with this annotation.
-      if (!self->rubyBase.empty()) {
-        if (self->rubyHarvest) {
+      if (!rubyBase.empty()) {
+        if (rubyHarvest) {
           // Glossary harvest BEFORE the moves below consume the strings.
-          RubyGlossary::collect(*self->rubyHarvest, self->rubyBase, self->rubyAnnotation);
-          self->rubyElemBase += self->rubyBase;
-          self->rubyElemRuby += self->rubyAnnotation;
-          self->rubyElemRunCount++;
+          RubyGlossary::collect(*rubyHarvest, rubyBase, rubyAnnotation);
+          rubyElemBase += rubyBase;
+          rubyElemRuby += rubyAnnotation;
+          rubyElemRunCount++;
         }
-        if (self->rubyDropped) self->rubyAnnotation.clear();
-        self->pushRun(RubyRun{std::move(self->rubyBase), std::move(self->rubyAnnotation), self->currentStyle(),
-                              self->hasEmphasis(), self->rubyBaseOffset});
-        self->rubyElemRuns++;
-        self->rubyBase.clear();
-        self->rubyBase.reserve(RUBY_RESERVE_HINT);
+        if (rubyDropped) rubyAnnotation.clear();
+        pushRun(RubyRun{std::move(rubyBase), std::move(rubyAnnotation), currentStyle(), hasEmphasis(), rubyBaseOffset});
+        rubyElemRuns++;
+        rubyBase.clear();
+        rubyBase.reserve(RUBY_RESERVE_HINT);
       }
-      self->rubyAnnotation.clear();
-      self->rubyAnnotation.reserve(RUBY_RESERVE_HINT);
+      rubyAnnotation.clear();
+      rubyAnnotation.reserve(RUBY_RESERVE_HINT);
       return;
     }
     if (strcasecmp(name, "ruby") == 0) {
       // Flush any remaining base text that had no <rt> (malformed markup).
-      if (!self->rubyBase.empty()) {
-        self->pushRun(
-            RubyRun{std::move(self->rubyBase), {}, self->currentStyle(), self->hasEmphasis(), self->rubyBaseOffset});
-        self->rubyBase.clear();
-        self->rubyBase.reserve(RUBY_RESERVE_HINT);
-      }
+      pushBareRubyBase();
       // Mono-ruby element (per-character <rt>s): also record the whole-element pair so
       // whole-word lookups (小林) match, not just per-character ones (小, 林).
-      if (self->rubyHarvest && self->rubyElemRunCount >= 2) {
-        RubyGlossary::collect(*self->rubyHarvest, self->rubyElemBase, self->rubyElemRuby);
+      if (rubyHarvest && rubyElemRunCount >= 2) {
+        RubyGlossary::collect(*rubyHarvest, rubyElemBase, rubyElemRuby);
       }
-      self->rubyElemBase.clear();
-      self->rubyElemRuby.clear();
-      self->rubyElemRunCount = 0;
-      self->mergeJukugo();
-      self->inRuby = false;
-      self->rubyDropped = false;
+      rubyElemBase.clear();
+      rubyElemRuby.clear();
+      rubyElemRunCount = 0;
+      mergeJukugo();
+      inRuby = false;
+      rubyDropped = false;
       // Furigana-dense text accumulates many small runs without currentText ever growing;
       // stream them onward at the same cadence as the byte bound (see SOFT_FLUSH_RUNS).
-      if (self->currentRuns.size() >= SOFT_FLUSH_RUNS) self->emitRuns(false);
-      self->closeFontScaleAt(self->elementDepth);
-      self->closeFontSlotAt(self->elementDepth);
+      if (currentRuns.size() >= SOFT_FLUSH_RUNS) emitRuns(false);
+      closeFontScaleAt(reader.depth());
+      closeFontSlotAt(reader.depth());
+      closeWhiteSpaceAt(reader.depth());
+      closeWeightAt(reader.depth());
       return;
     }
-    self->closeFontScaleAt(self->elementDepth);
-    self->closeFontSlotAt(self->elementDepth);
-    if (self->boldStack.closesHere(self->elementDepth)) {
-      self->flushCurrentText();
-      self->boldStack.close();
+    closeFontScaleAt(reader.depth());
+    closeFontSlotAt(reader.depth());
+    closeWhiteSpaceAt(reader.depth());
+    if (linkDepth >= 0 && linkDepth == reader.depth()) {
+      flushCurrentTextAtLink();
+      if (linkId != 0) sink->onLinkEnd();
+      linkId = 0;
+      linkDepth = -1;
     }
-    if (self->italicStack.closesHere(self->elementDepth)) {
-      self->flushCurrentText();
-      self->italicStack.close();
+    closeWeightAt(reader.depth());
+    if (boldStack.closesHere(reader.depth())) {
+      flushCurrentTextInline();
+      boldStack.close();
     }
-    if (self->emphasisStack.closesHere(self->elementDepth)) {
-      self->flushCurrentText();
-      self->emphasisStack.close();
+    if (italicStack.closesHere(reader.depth())) {
+      flushCurrentTextInline();
+      italicStack.close();
     }
-    if (isBlockTag(name)) {
-      if (self->indentCount > 0 && self->indentLevels[self->indentCount - 1].depth - 1 == self->elementDepth) {
-        self->flushCurrentText();
-        self->indentCount--;
+    if (emphasisStack.closesHere(reader.depth())) {
+      flushCurrentTextInline();
+      emphasisStack.close();
+    }
+    if (parser_rules::isVerticalBlockTag(name)) {
+      if (indentCount > 0 && indentLevels[indentCount - 1].depth == reader.depth()) {
+        flushCurrentText();
+        indentCount--;
       }
-      self->blockDepth--;
-      if (self->blockDepth <= 0) {
-        self->blockDepth = 0;
-        self->flushParagraph();
-      } else {
-        // A nested block ends its paragraph too. The source newline after </p> cannot be relied on: it
-        // is dropped as leading whitespace when the text ended inside an inline element (Kobo books
-        // wrap every sentence in a span). Also clears midParagraph after a streaming drain.
-        self->flushParagraph();
-      }
+      // A nested block ends its paragraph too. The source newline after </p> cannot be relied on: it
+      // is dropped as leading whitespace when the text ended inside an inline element (Kobo books
+      // wrap every sentence in a span). Also clears midParagraph after a streaming drain.
+      flushParagraph();
+      closeListItemAt(reader.depth());
+      listMarkers.close(reader.depth());
     }
   }
 
-  static void XMLCALL characterData(void* userData, const char* s, int len) {
-    auto* self = static_cast<TextExtractor*>(userData);
-    self->checkHeap("characterData");
-    self->yieldIfSliceOver();
-    // Position bookkeeping first, and independent of every layout-side early return below:
-    // the count must track the DOCUMENT, not what this layout chooses to render. Dropped
-    // inter-tag whitespace and text past a forced split still occupy source positions, and
-    // the horizontal parser counts them.
-    const uint32_t offsetOfThisRun = self->visibleTextOffset;
-    if (self->insideBody && self->skipDepth < 0 && !self->inRp) {
-      const auto* p = reinterpret_cast<const unsigned char*>(s);
-      const auto* end = p + len;
-      while (p < end) {
-        // Advance one UTF-8 sequence: a lead byte plus its continuation bytes.
-        const auto* seq = p;
-        p++;
-        while (p < end && (*p & 0xC0) == 0x80) p++;
-        self->visibleTextOffset++;
-        // The only whitespace the count leaves out: ASCII, U+00A0 and U+3000.
-        const bool whitespace = *seq == ' ' || *seq == '\t' || *seq == '\n' || *seq == '\r' ||
-                                (p - seq == 2 && seq[0] == 0xC2 && seq[1] == 0xA0) ||
-                                (p - seq == 3 && seq[0] == 0xE3 && seq[1] == 0x80 && seq[2] == 0x80);
-        if (!self->inRt && !whitespace) self->readableTextChars++;
-      }
+  void text(const std::string_view text, const uint32_t offset, bool /*counted*/) override {
+    const char* s = text.data();
+    int len = static_cast<int>(text.size());
+    if (!inRt) {
+      addLinkText(s, len);
+      if (std::any_of(s, s + len, [](const char c) { return static_cast<uint8_t>(c) > ' '; })) noteText();
     }
-    if (self->skipDepth >= 0) return;
-    if (self->inRp) return;
-    if (self->inRt) {
-      self->anchorsPending = 0;
-      self->appendChecked(self->rubyAnnotation, s, static_cast<size_t>(len));
-    } else if (self->inRuby) {
-      self->anchorsPending = 0;
-      if (self->boxOpenedAtDepth >= 0) self->boxHasText = true;  // a ruby word is the block's text too
-      if (self->rubyBase.empty()) self->rubyBaseOffset = offsetOfThisRun;
-      self->appendChecked(self->rubyBase, s, static_cast<size_t>(len));
+    if (inRt) {
+      anchorsPending = 0;
+      appendChecked(rubyAnnotation, s, static_cast<size_t>(len));
+    } else if (inRuby) {
+      anchorsPending = 0;
+      if (boxOpenedAtDepth >= 0) boxHasText = true;  // a ruby word is the block's text too
+      noteRubyBaseLink();
+      beginRubyBaseIfEmpty(offset);
+      appendChecked(rubyBase, s, static_cast<size_t>(len));
     } else {
       // Forced split for markup-less mega-paragraphs; see MAX_PARAGRAPH_BYTES. (Not applied
       // inside <ruby> -- ruby runs are a handful of characters by nature.)
-      if (self->currentText.size() + static_cast<size_t>(len) > MAX_PARAGRAPH_BYTES) {
-        LOG_DBG("VSC", "MAX_PARAGRAPH_BYTES forced split at %u bytes", static_cast<unsigned>(self->currentText.size()));
-        self->flushParagraph();
+      if (currentTextBytes() + static_cast<size_t>(len) > MAX_PARAGRAPH_BYTES) {
+        LOG_DBG("VSC", "MAX_PARAGRAPH_BYTES forced split at %u bytes", static_cast<unsigned>(currentText.size()));
+        flushParagraph();
       }
       // Drop inter-tag whitespace (the "\n" text nodes between <p>/<div> in pretty-printed
       // xhtml): laid out as real paragraphs they produced phantom blank pages -- e.g. an
       // empty page BEFORE a cover chapter's image page. Only leading whitespace is dropped;
-      // intentional blank lines arrive as explicit '\n' from <br/> in startElement, and
+      // intentional line breaks arrive as LINE_BREAK from <br/> in openElement(), and
       // whitespace inside running text lands with currentText already non-empty.
-      if (self->currentText.empty()) {
+      if (currentText.empty() && textContinues) {
+        currentTextOffset = offset;
+      } else if (currentText.empty()) {
         int firstInk = 0;
-        while (firstInk < len &&
-               (s[firstInk] == '\n' || s[firstInk] == '\r' || s[firstInk] == '\t' || s[firstInk] == ' ')) {
-          firstInk++;
+        while (firstInk < len && parser_rules::isHtmlSpace(s[firstInk])) firstInk++;
+        // Spaces left out before a run that goes on from splitRun() count for its size.
+        if (splitBytes > 0) splitBytes += static_cast<size_t>(firstInk);
+        if (firstInk == len) {
+          if (splitBytes >= SOFT_FLUSH_BYTES) splitBytes = 0;
+          return;
         }
-        if (firstInk == len) return;
-        if (self->boxOpenedAtDepth >= 0) self->boxHasText = true;
+        // Text that goes on from splitRun() does not begin here.
+        if (boxOpenedAtDepth >= 0 && splitBytes == 0) boxHasText = true;
         s += firstInk;
         len -= firstInk;
-        // The dropped whitespace was counted above, so the surviving text starts that many
+        // `offset` is before the dropped whitespace, so the surviving text starts that many
         // codepoints later. All of it is ASCII, so bytes and codepoints agree here.
-        self->currentTextOffset = offsetOfThisRun + static_cast<uint32_t>(firstInk);
+        currentTextOffset = offset + static_cast<uint32_t>(firstInk);
       }
-      self->anchorsPending = 0;  // text that is laid out
-      if (!self->appendChecked(self->currentText, s, static_cast<size_t>(len))) {
+      anchorsPending = 0;  // text that is laid out
+      const size_t textBefore = currentText.size();
+      if (!appendChecked(currentText, s, static_cast<size_t>(len))) {
         // Hand the buffered text on (frees it, allocates nothing) and try once more before dropping.
-        self->emitRuns(false);
-        self->appendChecked(self->currentText, s, static_cast<size_t>(len));
+        emitRuns(false);
+        appendChecked(currentText, s, static_cast<size_t>(len));
+      }
+      const CssWhiteSpace whiteSpace = currentWhiteSpace();
+      if (table.isOpen() || whiteSpace != CssWhiteSpace::Pre) {
+        joinSourceLines(std::min(textBefore, currentText.size()),
+                        !table.isOpen() && whiteSpace == CssWhiteSpace::PreLine);
       }
       // Streaming cadence: hand the buffered text onward as a seamless continuation well
       // before it grows large (see SOFT_FLUSH_BYTES).
-      if (self->currentText.size() >= SOFT_FLUSH_BYTES) self->emitRuns(false);
+      if (currentTextBytes() >= SOFT_FLUSH_BYTES) emitRuns(false);
     }
   }
 
-  static void XMLCALL defaultHandler(void* userData, const char* s, int len) {
-    if (len >= 4 && s[0] == '&') {
-      auto* self = static_cast<TextExtractor*>(userData);
-      std::string entity(s, static_cast<size_t>(len));
-      std::string resolved;
-      if (entity == "&nbsp;") {
-        resolved = " ";
-      } else if (entity == "&mdash;") {
-        resolved = "\xe2\x80\x94";
-      } else if (entity == "&ndash;") {
-        resolved = "\xe2\x80\x93";
-      } else if (entity == "&hellip;") {
-        resolved = "\xe2\x80\xa6";
-      } else if (entity == "&amp;") {
-        resolved = "&";
-      } else if (entity == "&lt;") {
-        resolved = "<";
-      } else if (entity == "&gt;") {
-        resolved = ">";
-      } else if (entity == "&quot;") {
-        resolved = "\"";
-      } else if (entity == "&apos;") {
-        resolved = "'";
-      } else {
-        return;
-      }
-
-      if (self->inRp) return;
-      self->anchorsPending = 0;
-      if (self->inRt) {
-        self->rubyAnnotation.append(resolved);
-      } else if (self->inRuby) {
-        self->beginRubyBaseIfEmpty();
-        self->rubyBase.append(resolved);
-      } else {
-        self->beginTextRunIfEmpty();
-        self->currentText.append(resolved);
+  void entity(const std::string_view source, const uint32_t offset, bool /*counted*/) override {
+    // A no-break space sets as an ordinary space in a column.
+    const std::string_view resolved = source == "\xc2\xa0" ? std::string_view(" ") : source;
+    if (!inRt) addLinkText(resolved.data(), static_cast<int>(resolved.size()));
+    anchorsPending = 0;
+    if (inRt) {
+      rubyAnnotation.append(resolved);
+    } else if (inRuby) {
+      beginRubyBaseIfEmpty(offset);
+      rubyBase.append(resolved);
+    } else {
+      beginTextRunIfEmpty(offset);
+      currentText.append(resolved);
+      if (resolved != " ") {
+        noteText();
+      } else if (reader.insideBody()) {
+        lineHasNbsp = true;
       }
     }
   }
@@ -1178,11 +1315,12 @@ namespace {
 
 // ---- Page (de)serialization (cache format v37) -----------------------------------------------
 // File layout:
-//   header: u8 version, i32 fontId, u16 viewportWidth, u16 viewportHeight, u8 lineSpacing,
-//           u8 furigana, i8 characterSpacing, u16 rightMargin, u16 pageCount, u32 indexOffset (pageCount/indexOffset
-//           patched post-stream)
+//   header: u8 version, the layout values (visitHeaderFields), u16 pageCount, u32 indexOffset, u32 visibleChars,
+//           u32 readableChars (from pageCount on patched post-stream)
 //   page records (variable length, written as pages are laid out)
 //   footer at indexOffset: pageCount x u32 file offset of each page record
+//   link table: u16 count, count x u16 page number
+//   anchor table
 // The footer lets loadSectionFile() open a chapter by reading only the header + 4 bytes/page,
 // and getPage() seek straight to one page -- pages are never all resident in RAM.
 
@@ -1192,9 +1330,19 @@ namespace {
 // back scrambled. G is const on the write side, mutable on the read side.
 struct PodReadArchive {
   HalFile& file;
+  bool ok = true;  // false once a read failed
   template <typename T>
   void operator()(T& v) {
-    serialization::readPod(file, v);
+    ok = serialization::readPod(file, v) && ok;
+  }
+};
+// Reads fields from a record already in memory.
+struct MemoryReadArchive {
+  const uint8_t* at;
+  template <typename T>
+  void operator()(T& v) {
+    memcpy(&v, at, sizeof(T));
+    at += sizeof(T);
   }
 };
 template <typename Sink>
@@ -1208,7 +1356,7 @@ struct PodWriteArchive {
 
 // G is const on the write side, mutable on the read side.
 template <typename Ar, typename G>
-void visitGlyphFields(Ar& ar, G& g) {
+constexpr void visitGlyphFields(Ar& ar, G& g) {
   // The record keeps its full-width fields; VerticalGlyph packs some into bit-fields, which cannot
   // be bound to the archive's references, so they pass through locals.
   uint32_t codepoint = g.codepoint;
@@ -1221,19 +1369,22 @@ void visitGlyphFields(Ar& ar, G& g) {
   uint8_t lineHeadFlush = g.lineHeadFlush;
   uint8_t scale8 = g.scale8;
   uint8_t fontSlot = g.fontSlot;
+  uint8_t linkId = g.linkId;
+  uint32_t offsets = g.byteOffset | (static_cast<uint32_t>(g.textOffsetLow) << 16);
   ar(codepoint);
   ar(column);
   ar(row);
   ar(g.x);
   ar(g.y);
   ar(paragraphIndex);
-  ar(g.byteOffset);
+  ar(offsets);
   ar(renderKind);
   ar(style);
   ar(emphasis);
   ar(lineHeadFlush);
   ar(scale8);
   ar(fontSlot);
+  ar(linkId);
   ar(g.textId);
   if constexpr (!std::is_const_v<G>) {
     g.codepoint = codepoint;
@@ -1246,6 +1397,9 @@ void visitGlyphFields(Ar& ar, G& g) {
     g.lineHeadFlush = lineHeadFlush;
     g.scale8 = scale8;
     g.fontSlot = fontSlot;
+    g.linkId = linkId;
+    g.byteOffset = offsets & 0xFFFF;
+    g.textOffsetLow = offsets >> 16;
   }
 }
 
@@ -1258,6 +1412,21 @@ void visitBoxFields(Ar& ar, R& r) {
   ar(r.edges);
 }
 
+template <typename Sink>
+void writeLinks(Sink& file, const std::vector<VerticalPageLink>& links) {
+  const auto count = static_cast<uint8_t>(std::min<size_t>(links.size(), MAX_LINKS_PER_PAGE));
+  serialization::writePod(file, count);
+  for (uint8_t i = 0; i < count; i++) {
+    const VerticalPageLink& link = links[i];
+    serialization::writePod(file, link.id);
+    serialization::writePod(file, link.continued);
+    const auto labelLen = static_cast<uint8_t>(strnlen(link.entry.number, FOOTNOTE_NUMBER_LEN - 1));
+    serialization::writePod(file, labelLen);
+    file.write(reinterpret_cast<const uint8_t*>(link.entry.number), labelLen);
+    serialization::writeString(file, link.entry.href);
+  }
+}
+
 // Sink is HalFile (direct, the historical path) or serialization::BufWriter
 // (whole page into RAM, flushed with one file.write) -- identical byte layout.
 template <typename Sink>
@@ -1266,6 +1435,8 @@ bool writePage(Sink& file, const VerticalPage& page) {
   // learn the current page's source position from the page it already loaded, with no extra
   // seek per turn (the reverse direction uses the index table -- see readPageStartOffsets).
   serialization::writePod(file, page.visibleTextOffset);
+  // Second, so loadSectionFootnotes() reads a page's links without the glyphs after them.
+  writeLinks(file, page.links);
   const bool isImg = page.isImagePage();
   serialization::writePod(file, isImg);
   if (isImg) {
@@ -1311,8 +1482,70 @@ bool writePage(Sink& file, const VerticalPage& page) {
 // cache and trigger an expensive rebuild loop.
 enum class ReadResult { Ok, HeapRefused, Corrupt };
 
+// A page is read, drawn and freed, so its buffers may be anywhere malloc finds room for them.
+bool fitsPageRead(const size_t bytes) { return fitsHeap(bytes, TextExtractor::GROWTH_MARGIN); }
+
+ReadResult refuseRead(const char* what, const uint32_t bytes) {
+  LOG_ERR("VSC", "Page %s need %u bytes, largest block %u; refusing read", what, bytes,
+          vertical_batch::largestBlockFor(bytes));
+  return ReadResult::HeapRefused;
+}
+
+ReadResult readLinks(HalFile& file, std::vector<VerticalPageLink>& links) {
+  links.clear();
+  uint8_t count = 0;
+  if (!serialization::readPod(file, count) || count > MAX_LINKS_PER_PAGE) return ReadResult::Corrupt;
+  if (count == 0) return ReadResult::Ok;
+  const uint32_t bytes = count * static_cast<uint32_t>(sizeof(VerticalPageLink));
+  if (links.capacity() < count && !fitsPageRead(bytes)) return refuseRead("links", bytes);
+  links.reserve(count);
+  for (uint8_t i = 0; i < count; i++) {
+    if (!fitsPageRead(FOOTNOTE_HREF_LEN)) return refuseRead("link target", FOOTNOTE_HREF_LEN);
+    VerticalPageLink& link = links.emplace_back();
+    uint8_t labelLen = 0;
+    if (!serialization::readPod(file, link.id) || !serialization::readPod(file, link.continued) ||
+        !serialization::readPod(file, labelLen) || labelLen >= FOOTNOTE_NUMBER_LEN ||
+        file.read(reinterpret_cast<uint8_t*>(link.entry.number), labelLen) != labelLen ||
+        !serialization::tryReadString(file, link.entry.href, FOOTNOTE_HREF_LEN - 1)) {
+      LOG_ERR("VSC", "Corrupt page record: link %u of %u", i, count);
+      return ReadResult::Corrupt;
+    }
+    link.entry.number[labelLen] = '\0';
+  }
+  return ReadResult::Ok;
+}
+
+// Bytes one glyph takes in a page record.
+struct PodSizeArchive {
+  uint32_t bytes = 0;
+  template <typename T>
+  constexpr void operator()(const T&) {
+    bytes += sizeof(T);
+  }
+};
+constexpr uint32_t glyphRecordBytes() {
+  PodSizeArchive size;
+  const VerticalGlyph g;
+  visitGlyphFields(size, g);
+  return size.bytes;
+}
+constexpr uint32_t GLYPH_RECORD_BYTES = glyphRecordBytes();
+static_assert(GLYPH_RECORD_BYTES == 29, "The glyph record changed: raise VSECTION_FILE_VERSION");
+
+// A length that runs past the end of the file is a damaged record, whatever the heap holds.
+bool pastEndOfFile(const HalFile& file, const uint32_t bytes) {
+  const int remaining = file.available();
+  return remaining >= 0 && bytes > static_cast<uint32_t>(remaining);
+}
+
+// Every read is checked: a card error here would otherwise leave a page with wrong or missing text in memory.
 ReadResult readPage(HalFile& file, VerticalPage& page) {
-  serialization::readPod(file, page.visibleTextOffset);
+  const auto cutShort = [](const char* what) {
+    LOG_ERR("VSC", "Page record cut short at its %s", what);
+    return ReadResult::Corrupt;
+  };
+  if (!serialization::readPod(file, page.visibleTextOffset)) return cutShort("text offset");
+  if (const ReadResult links = readLinks(file, page.links); links != ReadResult::Ok) return links;
   page.glyphs.clear();
   page.boxes.clear();
   page.texts.clear();
@@ -1320,23 +1553,22 @@ ReadResult readPage(HalFile& file, VerticalPage& page) {
   page.imageSrcPath.clear();
 
   bool isImg = false;
-  serialization::readPod(file, isImg);
+  if (!serialization::readPod(file, isImg)) return cutShort("kind");
   if (isImg) {
-    serialization::readString(file, page.imagePath);
-    serialization::readString(file, page.imageSrcPath);
-    serialization::readPod(file, page.imageWidth);
-    serialization::readPod(file, page.imageHeight);
-    serialization::readPod(file, page.imageRotated);
-    return page.imagePath.empty() ? ReadResult::Corrupt : ReadResult::Ok;
+    bool lowMemory = false;
+    if (readPageString(file, page.imagePath, &lowMemory) && readPageString(file, page.imageSrcPath, &lowMemory) &&
+        serialization::readPods(file, page.imageWidth, page.imageHeight, page.imageRotated) &&
+        !page.imagePath.empty()) {
+      return ReadResult::Ok;
+    }
+    return lowMemory ? ReadResult::HeapRefused : cutShort("image");
   }
 
-  uint32_t glyphCount;
-  serialization::readPod(file, glyphCount);
-  serialization::readPod(file, page.columnCount);
-  serialization::readPod(file, page.rowsPerColumn);
-
+  uint32_t glyphCount = 0;
   uint8_t boxCount = 0;
-  serialization::readPod(file, boxCount);
+  if (!serialization::readPods(file, glyphCount, page.columnCount, page.rowsPerColumn, boxCount)) {
+    return cutShort("counts");
+  }
   if (boxCount > 8) {
     LOG_ERR("VSC", "Corrupt page record: %u boxes", boxCount);
     return ReadResult::Corrupt;
@@ -1348,6 +1580,7 @@ ReadResult readPage(HalFile& file, VerticalPage& page) {
     visitBoxFields(ar, r);
     page.boxes.push_back(r);
   }
+  if (!ar.ok) return cutShort("boxes");
 
   // One page is bounded by screen geometry (a few hundred cells); a corrupt count must not
   // drive a huge reserve on a heap that can't take it.
@@ -1366,22 +1599,33 @@ ReadResult readPage(HalFile& file, VerticalPage& page) {
   // build's serve slot) reads with zero allocation and must not be refused. 2K margin, not
   // more: the render draws from a REFERENCE and the page is freed/reused right after; a 4K
   // margin permanently starved mid-build page turns against a stable 13.3K hole.
-  if (page.glyphs.capacity() < glyphCount && ESP.getMaxAllocHeap() < glyphBytes + 2 * 1024) {
-    LOG_ERR("VSC", "Page record needs %u bytes, maxAlloc=%u; refusing read", glyphBytes, ESP.getMaxAllocHeap());
-    return ReadResult::HeapRefused;
+  if (page.glyphs.capacity() < glyphCount && !fitsPageRead(glyphBytes)) {
+    if (pastEndOfFile(file, glyphCount * GLYPH_RECORD_BYTES)) {
+      LOG_ERR("VSC", "Corrupt page record: %u glyphs past the end of the file", glyphCount);
+      return ReadResult::Corrupt;
+    }
+    return refuseRead("glyphs", glyphBytes);
   }
   page.glyphs.reserve(glyphCount);
 
-  for (uint32_t gi = 0; gi < glyphCount; gi++) {
-    VerticalGlyph g;
-    visitGlyphFields(ar, g);
-    page.glyphs.push_back(g);
+  // Several records at a time: every read takes the storage lock.
+  constexpr uint32_t RECORDS_PER_READ = 6;
+  uint8_t records[RECORDS_PER_READ * GLYPH_RECORD_BYTES];
+  for (uint32_t left = glyphCount; left > 0;) {
+    const uint32_t count = std::min(left, RECORDS_PER_READ);
+    const auto bytes = count * GLYPH_RECORD_BYTES;
+    if (file.read(records, bytes) != static_cast<int>(bytes)) return cutShort("glyphs");
+    for (uint32_t i = 0; i < count; i++) {
+      MemoryReadArchive record{records + i * GLYPH_RECORD_BYTES};
+      visitGlyphFields(record, page.glyphs.emplace_back());
+    }
+    left -= count;
   }
 
   // Per-page text pool (v104). Out-of-range textIds render as "no text" (glyphText bounds-
   // checks), so a short pool degrades visibly but safely.
   uint16_t textCount = 0;
-  serialization::readPod(file, textCount);
+  if (!serialization::readPod(file, textCount)) return cutShort("text count");
   if (textCount > MAX_GLYPHS_PER_PAGE) {
     LOG_ERR("VSC", "Corrupt page record: %u pool texts", textCount);
     return ReadResult::Corrupt;
@@ -1390,19 +1634,25 @@ ReadResult readPage(HalFile& file, VerticalPage& page) {
   // -fno-exceptions, and a valid on-disk record read on a momentarily tight heap must come
   // back as HeapRefused (retry later), never a crash and never a cache invalidation.
   const uint32_t textVecBytes = static_cast<uint32_t>(textCount) * sizeof(std::string);
-  if (page.texts.capacity() < textCount && ESP.getMaxAllocHeap() < textVecBytes + 2 * 1024) {
-    LOG_ERR("VSC", "Text pool needs %u bytes, maxAlloc=%u; refusing read", textVecBytes, ESP.getMaxAllocHeap());
-    return ReadResult::HeapRefused;
+  if (page.texts.capacity() < textCount && !fitsPageRead(textVecBytes)) {
+    if (pastEndOfFile(file, textCount * static_cast<uint32_t>(sizeof(uint16_t)))) {
+      LOG_ERR("VSC", "Corrupt page record: %u pool texts past the end of the file", textCount);
+      return ReadResult::Corrupt;
+    }
+    return refuseRead("texts", textVecBytes);
   }
   page.texts.reserve(textCount);
   for (uint16_t ti = 0; ti < textCount; ti++) {
     uint16_t len = 0;
-    serialization::readPod(file, len);
+    if (!serialization::readPod(file, len)) return cutShort("text length");
     std::string t;
     if (len > 0) {
-      if (ESP.getMaxAllocHeap() < static_cast<uint32_t>(len) + 2 * 1024) {
-        LOG_ERR("VSC", "Pool text %u needs %u bytes, maxAlloc=%u; refusing read", ti, len, ESP.getMaxAllocHeap());
-        return ReadResult::HeapRefused;
+      if (!fitsPageRead(len)) {
+        if (pastEndOfFile(file, len)) {
+          LOG_ERR("VSC", "Corrupt page record: pool text %u past the end of the file", ti);
+          return ReadResult::Corrupt;
+        }
+        return refuseRead("text", len);
       }
       t.resize(len);
       if (file.read(reinterpret_cast<uint8_t*>(t.data()), len) != static_cast<int>(len)) {
@@ -1413,36 +1663,6 @@ ReadResult readPage(HalFile& file, VerticalPage& page) {
     page.texts.push_back(std::move(t));
   }
   return ReadResult::Ok;
-}
-
-// Streams the temp HTML once looking for "<rt", to decide ruby layout geometry (column gap /
-// right padding) before the first paragraph is laid out. The old design scanned the fully
-// accumulated paragraph list for ruby runs; a streaming pipeline has to know up front. A false
-// positive (e.g. "<rt" inside a comment) merely pads columns slightly -- harmless.
-bool fileContainsRubyTag(const std::string& path) {
-  HalFile f;
-  if (!Storage.openFileForRead("VSC", path, f)) return false;
-  uint8_t buf[512];
-  int state = 0;  // matched prefix length of "<rt"
-  int n;
-  while ((n = f.read(buf, sizeof(buf))) > 0) {
-    for (int i = 0; i < n; i++) {
-      const char c = static_cast<char>(buf[i]);
-      if (state == 0) {
-        state = (c == '<') ? 1 : 0;
-      } else if (state == 1) {
-        state = (c == 'r') ? 2 : (c == '<' ? 1 : 0);
-      } else {
-        if (c == 't') {
-          f.close();
-          return true;
-        }
-        state = (c == '<') ? 1 : 0;
-      }
-    }
-  }
-  f.close();
-  return false;
 }
 
 // Concrete sink: feeds each extracted paragraph straight into the column layout, and whenever a
@@ -1468,6 +1688,91 @@ struct LayoutPageSink final : ParagraphSink {
   // merged into <cache>/ruby.bin after a successful parse (see RubyGlossary). Bounded by
   // RubyGlossary's per-section cap, so worst case is a few KB of short strings.
   std::vector<RubyGlossary::Pair> rubyHarvest;
+
+  // Links opened and not yet on a finished page for good, oldest first: an id on a glyph only means
+  // something next to its entry here, which writeOne() copies into the page. Bounded by the text in
+  // flight between the parser and the page writer.
+  struct PendingLink {
+    VerticalPageLink link;
+    uint32_t start = 0;  // visible text offset
+    int labelLen = 0;
+  };
+  // Larger batches have more text in flight. Below the 255 ids there are, so none repeats in here.
+  static constexpr size_t MAX_PENDING_LINKS = std::min<size_t>(64 * vertical_batch::kScale, 240);
+  // Text is laid out early from here on, so that short links close together do not reach the limit.
+  static constexpr size_t FLUSH_PENDING_LINKS = MAX_PENDING_LINKS * 3 / 4;
+  std::vector<PendingLink> pendingLinks;
+  uint8_t lastLinkId = 0;
+  // Page of each link for the chapter's list, in order.
+  std::vector<uint16_t> listedLinkPages;
+  bool droppedLinkForHeap = false;
+
+  template <typename T>
+  bool canGrow(const std::vector<T>& v) {
+    if (v.size() < v.capacity()) return true;
+    if (TextExtractor::canAllocate(std::max<size_t>(4, v.capacity() * 2) * sizeof(T))) return true;
+    droppedLinkForHeap = true;
+    return false;
+  }
+
+  uint8_t onLinkStart(const char* href, const uint32_t visibleTextOffset) override {
+    const size_t hrefLen = strnlen(href, FOOTNOTE_HREF_LEN);
+    // A cut target would lead somewhere else.
+    if (failed || hrefLen == FOOTNOTE_HREF_LEN) return 0;
+    if (pendingLinks.size() >= MAX_PENDING_LINKS) {
+      LOG_DBG("VSC", "Too many links close together; '%s' left out", href);
+      return 0;
+    }
+    if (!canGrow(pendingLinks)) return 0;
+    if (!TextExtractor::canAllocate(hrefLen + 1)) {
+      droppedLinkForHeap = true;
+      return 0;
+    }
+    lastLinkId = lastLinkId == UINT8_MAX ? 1 : static_cast<uint8_t>(lastLinkId + 1);
+    PendingLink& pending = pendingLinks.emplace_back();
+    pending.link.id = lastLinkId;
+    pending.link.entry.href.assign(href, hrefLen);
+    pending.start = visibleTextOffset;
+    return lastLinkId;
+  }
+  void onLinkText(const char* s, const int len) override {
+    if (pendingLinks.empty()) return;
+    PendingLink& pending = pendingLinks.back();
+    pending.labelLen = epub_link::appendLabel(pending.link.entry.number, pending.labelLen, s, len);
+  }
+
+  // Gives a finished page the links its characters are in, and forgets the links that end before it.
+  void attachLinks(VerticalPage& p) {
+    p.links.clear();
+    if (pendingLinks.empty()) return;
+    // A link whose successor starts before this page is over before it.
+    size_t done = 0;
+    while (done + 1 < pendingLinks.size() && pendingLinks[done + 1].start < p.visibleTextOffset) done++;
+    pendingLinks.erase(pendingLinks.begin(), pendingLinks.begin() + static_cast<std::ptrdiff_t>(done));
+    size_t last = 0;
+    for (size_t i = 0; i < pendingLinks.size(); i++) {
+      PendingLink& pending = pendingLinks[i];
+      const uint8_t id = pending.link.id;
+      if (std::none_of(p.glyphs.begin(), p.glyphs.end(), [id](const VerticalGlyph& g) { return g.linkId == id; })) {
+        continue;
+      }
+      last = i;
+      if (p.links.size() >= MAX_LINKS_PER_PAGE) continue;
+      if (!canGrow(p.links) || !TextExtractor::canAllocate(pending.link.entry.href.size() + 1)) {
+        droppedLinkForHeap = true;
+        continue;
+      }
+      VerticalPageLink& link = p.links.emplace_back(pending.link);
+      epub_link::trimLabel(link.entry.number);
+      if (link.continued || link.entry.number[0] == '\0') continue;
+      pending.link.continued = true;
+      if (listedLinkPages.size() < MAX_LINKS_PER_CHAPTER && canGrow(listedLinkPages)) {
+        listedLinkPages.push_back(static_cast<uint16_t>(pageOffsets.size()));
+      }
+    }
+    // Only the last link on the page can go on into the next one.
+    pendingLinks.erase(pendingLinks.begin(), pendingLinks.begin() + static_cast<std::ptrdiff_t>(last));
+  }
 
   void onBlockStyleStart(const VerticalBlockParams& params) override { layout.markBlockStart(params); }
   void onBlockStyleSet(const VerticalBlockParams& params) override { layout.setOpenBlockParams(params); }
@@ -1513,6 +1818,7 @@ struct LayoutPageSink final : ParagraphSink {
   uint32_t anchorOffset = UINT32_MAX;
   bool anchorPreviewOnly = false;
   bool anchorReached = false;
+  uint32_t targetOffset = UINT32_MAX;  // see VerticalSection::setTargetOffset(); cleared once found
   int seedTarget = -1;
   void (*anchorPageFn)(void*, int) = nullptr;
   int fontReleasedForReq_ = -1;  // one font-cache release per starved request; see servePageRequest()
@@ -1525,11 +1831,13 @@ struct LayoutPageSink final : ParagraphSink {
   // own starved measurements to judge whether its layout is approximate; a draw's misses are not
   // layout, and counting them stamped a correct chapter stale for a rebuild on the next open.
   uint32_t starvedWhileDrawing = 0;
+  bool pageShown = false;  // this layout has drawn a page for the reader
   void renderEarly(const VerticalPage& page, const int pageIndex) {
     FontDecompressor* fd = nullptr;
     if (auto* fcm = renderer.getFontCacheManager()) fd = fcm->getDecompressor();
     const uint32_t before = fd ? fd->getStarvedGlyphCount() : 0;
     earlyRenderFn(earlyRenderCtx, page, pageIndex);
+    pageShown = true;
     if (fd) starvedWhileDrawing += fd->getStarvedGlyphCount() - before;
   }
 
@@ -1546,12 +1854,16 @@ struct LayoutPageSink final : ParagraphSink {
         viewportWidth(viewportWidth),
         viewportHeight(viewportHeight) {}
 
-  static size_t utf8Count(const std::string& s) {
-    size_t n = 0;
-    for (const char c : s) {
-      if ((static_cast<unsigned char>(c) & 0xC0) != 0x80) n++;
-    }
-    return n;
+  // Ends the page in progress. One that holds nothing but list markers is dropped: it belongs to an item
+  // that opens with an image page, which has no place for them.
+  void writePendingTail() {
+    VerticalPage page;
+    if (failed || !layout.finalizePendingPage(page)) return;
+    const bool onlyMarkers =
+        !page.glyphs.empty() && std::all_of(page.glyphs.begin(), page.glyphs.end(), [](const VerticalGlyph& g) {
+          return g.renderKind == VerticalGlyph::ListMarker;
+        });
+    if (!onlyMarkers) writeOne(page);
   }
 
   // The page break before the anchor: pages so far are written, the next page starts here.
@@ -1559,8 +1871,7 @@ struct LayoutPageSink final : ParagraphSink {
     if (!anchorPreviewOnly) {
       // Written while anchorReached is still false, so none of these pages serves a request.
       flushText();
-      VerticalPage pendingTail;
-      if (!failed && layout.finalizePendingPage(pendingTail)) writeOne(pendingTail);
+      writePendingTail();
     }
     anchorReached = true;
     if (anchorPreviewOnly) return;
@@ -1570,11 +1881,17 @@ struct LayoutPageSink final : ParagraphSink {
 
   void onParagraph(std::vector<RubyRun>& runs, const bool continuesPrevious) override {
     if (failed) return;
+    if (flushOwed) flushText();
     if (anchorOffset != UINT32_MAX && !anchorReached && !runs.empty()) {
-      const RubyRun& last = runs.back();
-      if (last.visibleTextOffset + utf8Count(last.baseText) <= anchorOffset) {
+      // A blank line that ends the paragraph can be a run of its own, without any text.
+      const bool blankLast = runs.size() > 1 && runs.back().baseText.size() == 1 &&
+                             runs.back().baseText[0] == VerticalParsedText::BLANK_LINE;
+      const RubyRun& last = blankLast ? runs[runs.size() - 2] : runs.back();
+      if (last.visibleTextOffset + VerticalParsedText::countedChars(last) <= anchorOffset) {
         if (anchorPreviewOnly) {
           runs.clear();
+          // No page comes of this text to drop its links. The last one may go on past the anchor.
+          if (pendingLinks.size() > 1) pendingLinks.erase(pendingLinks.begin(), pendingLinks.end() - 1);
           return;
         }
       } else {
@@ -1584,7 +1901,7 @@ struct LayoutPageSink final : ParagraphSink {
         size_t i = 0;
         while (i < runs.size()) {
           RubyRun& r = runs[i];
-          const uint32_t len = static_cast<uint32_t>(utf8Count(r.baseText));
+          const uint32_t len = VerticalParsedText::countedChars(r);
           if (r.visibleTextOffset >= anchorOffset) break;
           if (r.visibleTextOffset + len <= anchorOffset || !r.rubyText.empty()) {
             if (!r.rubyText.empty() && r.visibleTextOffset + len > anchorOffset) break;
@@ -1595,7 +1912,7 @@ struct LayoutPageSink final : ParagraphSink {
           const uint32_t keep = anchorOffset - r.visibleTextOffset;
           size_t pos = 0;
           for (uint32_t cp = 0; pos < r.baseText.size();) {
-            if ((static_cast<unsigned char>(r.baseText[pos]) & 0xC0) != 0x80) {
+            if (VerticalParsedText::isCounted(r.baseText[pos])) {
               if (cp == keep) break;
               ++cp;
             }
@@ -1653,6 +1970,10 @@ struct LayoutPageSink final : ParagraphSink {
       return n;
     };
     auto pushRun = [&](RubyRun&& run) {
+      if (flushOwed) {
+        flushText();
+        if (failed) return;
+      }
       // Only baseText contributes actual stream_ entries -- rubyText is folded into each base
       // character's PendingChar.rubyText field. Counting is EXACT (UTF-8 lead bytes): the old
       // bytes/3 estimate undercounted ASCII runs 3x, letting a chunk overshoot the batch cap
@@ -1665,7 +1986,8 @@ struct LayoutPageSink final : ParagraphSink {
         firstChunkOfParagraph = false;
         chunk.clear();
         chunkEstimatedChars = 0;
-        if (layout.pendingCount() >= BATCH_CHARS) flushText();
+        // Laid out before the next run, or at the end of the paragraph.
+        if (layout.pendingCount() >= BATCH_CHARS) flushOwed = true;
       }
     };
     // Chunking can only split BETWEEN runs, but sparse-furigana prose delivers multi-KB
@@ -1698,12 +2020,11 @@ struct LayoutPageSink final : ParagraphSink {
             }
             end++;
           }
-          RubyRun slice;
+          RubyRun slice = run;  // its text is in base
           slice.baseText = base.substr(pos, end - pos);
-          slice.style = run.style;
-          slice.emphasis = run.emphasis;
           slice.visibleTextOffset = run.visibleTextOffset + cpConsumed;
-          cpConsumed += static_cast<uint32_t>(chars);
+          cpConsumed += VerticalParsedText::countedChars(slice);
+          if (slice.baseText.find(VerticalParsedText::LINE_BREAK) != std::string::npos) run.indentQuarters = 0;
           pushRun(std::move(slice));
           pos = end;
         }
@@ -1716,11 +2037,21 @@ struct LayoutPageSink final : ParagraphSink {
       layout.addAnnotatedParagraph(chunk, !firstChunkOfParagraph);
     }
     runs.clear();  // free this paragraph's text now -- layout owns its own copy in the stream
-    if (layout.pendingCount() >= BATCH_CHARS) flushText();
+    if (flushOwed || layout.pendingCount() >= BATCH_CHARS ||
+        (pendingLinks.size() >= FLUSH_PENDING_LINKS && layout.pendingCount() > 0)) {
+      // In a styled block the layout waits for what comes next: when the block ends here, a page that its
+      // last column fills closes the block's frame.
+      if (layout.blockOpen()) {
+        flushOwed = true;
+      } else {
+        flushText();
+      }
+    }
   }
 
   void onImage(const std::string& src, const uint32_t visibleTextOffset) override {
     if (failed) return;
+    if (flushOwed) flushText();
     if (anchorOffset != UINT32_MAX && !anchorReached && visibleTextOffset >= anchorOffset) {
       reachAnchor();  // the reading position is this image page
       if (failed) return;
@@ -1752,18 +2083,15 @@ struct LayoutPageSink final : ParagraphSink {
       }
     }
     flushText();
-    VerticalPage pendingTail;
-    if (layout.finalizePendingPage(pendingTail)) writeOne(pendingTail);
+    writePendingTail();
     imagePage.visibleTextOffset = visibleTextOffset;
     writeOne(imagePage);
   }
 
-  static void writePageCallback(void* ctx, const VerticalPage& page) {
-    static_cast<LayoutPageSink*>(ctx)->writeOne(page);
-  }
+  static void writePageCallback(void* ctx, VerticalPage& page) { static_cast<LayoutPageSink*>(ctx)->writeOne(page); }
 
   // isFinalFlush must be true ONLY for the chapter's true last flush (see the caller in
-  // streamParseAndLayout(), after extractor.flushParagraph()) -- every mid-chapter call (the
+  // finishBuild(), after extractor.flushParagraph()) -- every mid-chapter call (the
   // BATCH_CHARS trigger below, onImage()'s pre-image flush) must pass false so a batch boundary
   // that lands mid-page continues that page on the next call instead of finalizing it early. See
   // VerticalParsedText::layoutPages()'s isFinalFlush doc comment for the full rationale.
@@ -1780,7 +2108,10 @@ struct LayoutPageSink final : ParagraphSink {
   }
   static bool cancelDuringExtraction(void* self) { return static_cast<LayoutPageSink*>(self)->checkCancelled(); }
 
+  // A flush that onParagraph() put off until the next text or image.
+  bool flushOwed = false;
   void flushText(bool isFinalFlush = false) {
+    flushOwed = false;
     if (checkCancelled()) return;
     if (!isFinalFlush && layout.pendingCount() == 0) return;
     // Streaming pages out via callback as they're finalized keeps at most ~2 pages' worth of
@@ -1856,8 +2187,9 @@ struct LayoutPageSink final : ParagraphSink {
 #endif
   }
 
-  void writeOne(const VerticalPage& p) {
+  void writeOne(VerticalPage& p) {
     if (failed) return;  // a cancel latched mid-batch: the rest of this batch is discarded too
+    attachLinks(p);
     if (anchorPreviewOnly) {
       // The first page from the anchor is all a preview build makes: draw it and stop.
       if (!anchorReached) return;
@@ -1866,12 +2198,12 @@ struct LayoutPageSink final : ParagraphSink {
       failed = true;
       return;
     }
-    // Approximates TextExtractor's visibleTextOffset (see characterData): each glyph, its ruby text,
+    // Approximates ChapterHtmlReader::textOffset(): each glyph, its ruby text,
     // a run's whole string. Whitespace is not on the page, so this may run slightly behind.
     uint32_t pageChars = 0;
     for (const auto& g : p.glyphs) {
-      if (VerticalParsedText::isImageMarker(g.codepoint)) continue;
-      const auto text = static_cast<uint32_t>(utf8Count(p.glyphTextStr(g)));
+      if (VerticalParsedText::isImageMarker(g.codepoint) || g.renderKind == VerticalGlyph::ListMarker) continue;
+      const auto text = VerticalParsedText::countedChars(p.glyphTextStr(g));
       const bool run = g.renderKind == VerticalGlyph::RotatedRun || g.renderKind == VerticalGlyph::UprightRun;
       pageChars += run ? std::max<uint32_t>(text, 1) : 1 + text;
     }
@@ -1945,6 +2277,20 @@ struct LayoutPageSink final : ParagraphSink {
     servePageRequest(p, static_cast<int>(pageOffsets.size()) - 1);
   }
 
+  // Same rule as getPageForVisibleTextOffset(): the last page starting at or before the offset. An
+  // image page shares the offset of the text page after it, which wins unless the image page has the
+  // saved number, as in getPageForSavedText().
+  bool findTargetOffset(const VerticalPage& justWritten, const int lastBuilt) {
+    if (targetOffset == UINT32_MAX) return true;
+    const uint32_t start = justWritten.visibleTextOffset;
+    if (start < targetOffset || (start == targetOffset && justWritten.isImagePage() && lastBuilt != seedTarget))
+      return false;
+    const int page = start == targetOffset ? lastBuilt : std::max(0, lastBuilt - 1);
+    targetOffset = UINT32_MAX;
+    if (anchorPageFn) anchorPageFn(earlyRenderCtx, page);
+    return true;
+  }
+
   // Show-the-page-during-the-build engine, shared by the initial early first render (the
   // request is seeded with the reader's target page at build start) and mid-build page
   // turns: whenever a page finishes writing, serve the newest request -- directly if it IS
@@ -1962,6 +2308,7 @@ struct LayoutPageSink final : ParagraphSink {
       buildNoticeFn(buildNoticeCtx);
     }
     if (anchorOffset != UINT32_MAX && !anchorReached) return;  // requests are still estimates
+    if (!findTargetOffset(justWritten, lastBuilt)) return;     // the same
     const int req = pageRequest->load(std::memory_order_relaxed);
     if (req < 0 || req > lastBuilt) return;
     // Serving renders a page mid-build, and parts of that path allocate bare -- under
@@ -2030,7 +2377,7 @@ struct LayoutPageSink final : ParagraphSink {
         if (auto* fcm = renderer.getFontCacheManager()) fcm->releaseAllFontMemory();
         return;
       }
-      if (okRead == ReadResult::HeapRefused) {
+      if (okRead == ReadResult::HeapRefused && !pageShown) {
         // Even after the font release there is not enough contiguous heap, and there will not
         // be until the build ends -- the layout's working set is what is holding it. Leaving
         // the request here strands the reader on a blank screen for the whole chapter (device
@@ -2040,6 +2387,8 @@ struct LayoutPageSink final : ParagraphSink {
         pageRequest->store(lastBuilt + 1, std::memory_order_relaxed);
         return;
       }
+      // A turn stays pending: another page would skip the text between. It is served when the heap
+      // allows, or lands when the layout ends.
       lastRefusedAttemptKey = attemptKey;
       return;
     }
@@ -2194,35 +2543,37 @@ struct LayoutPageSink final : ParagraphSink {
   }
 };
 
-// Byte offset of the pageCount field: everything createSectionFile writes ahead of it. Keep in step
-// with that write order. This is a SEEK target, so a stale value silently overwrites the preceding
-// field instead of failing -- adding the furigana flag without updating it wrote pageCount over the
-// flag, and a chapter whose page count happened to equal the flag passed the parameter check and
-// then read its page table from a shifted offset ("empty chapter").
-constexpr size_t HEADER_PAGECOUNT_OFFSET = sizeof(uint8_t)      // version
-                                           + sizeof(int)        // fontId
-                                           + sizeof(uint16_t)   // viewportWidth
-                                           + sizeof(uint16_t)   // viewportHeight
-                                           + sizeof(uint8_t)    // lineSpacing
-                                           + sizeof(uint8_t)    // furiganaFlag
-                                           + sizeof(int8_t)     // characterSpacing
-                                           + sizeof(uint16_t)   // rightMarginPx
-                                           + sizeof(uint32_t);  // bookFontsSignature
+// The line spacing byte, with the top bit set when Embedded Style is off.
+constexpr uint8_t lineSpacingCacheByte(const ReaderRenderSpec& spec) {
+  return static_cast<uint8_t>(spec.lineSpacingLevel | (spec.embeddedStyle ? 0 : 0x80));
+}
+
+// The layout values of the header, in file order (see SectionHeader.h).
+template <typename Visit>
+constexpr void visitHeaderFields(const ReaderRenderSpec& spec, Visit& visit) {
+  visit("fontId", spec.fontId);
+  visit("viewportWidth", spec.viewportWidth);
+  visit("viewportHeight", spec.viewportHeight);
+  visit("lineSpacing", lineSpacingCacheByte(spec));
+  visit("furigana", furiganaCacheByte(spec));
+  visit("characterSpacing", spec.characterSpacing);
+  visit("rightMargin", spec.rightMarginPx);
+  visit("extraFonts", spec.extraFontsKey());
+}
+
+constexpr uint32_t headerFieldBytes() {
+  section_header::Size size;
+  visitHeaderFields(ReaderRenderSpec{}, size);
+  return size.bytes;
+}
+
+// The page count and what follows it in the header are written last, by a seek back to here.
+constexpr uint32_t PAGE_COUNT_SLOT = sizeof(VSECTION_FILE_VERSION) + headerFieldBytes();
+// Behind the slot: the page count, the index offset and the two text totals.
+constexpr uint32_t HEADER_SIZE = PAGE_COUNT_SLOT + sizeof(uint16_t) + 3 * sizeof(uint32_t);
+static_assert(HEADER_SIZE == 32, "The header changed: raise VSECTION_FILE_VERSION");
 
 }  // namespace
-
-// Largest block the styled-block table needs before it is attempted. The table is all-or-nothing
-// (a partial one silently drops whichever selectors sit late in the file), so it is skipped rather
-// than truncated.
-//
-// collectVerticalStyles() reserves its cap in ONE allocation, so the contiguous requirement is
-// exactly that reservation plus a little slack (it checks again right before reserving). The
-// working room the rest of the build needs is free heap, not part of the same block.
-constexpr size_t STYLED_BLOCK_TABLE_ENTRIES = 256;  // must match collectVerticalStyles()'s maxOut default
-constexpr uint32_t STYLED_BLOCK_TABLE_BYTES =
-    static_cast<uint32_t>(STYLED_BLOCK_TABLE_ENTRIES * sizeof(CssParser::VerticalBlockRule));
-constexpr uint32_t MIN_MAX_ALLOC_FOR_STYLED_BLOCKS = STYLED_BLOCK_TABLE_BYTES + 2 * 1024;
-constexpr uint32_t MIN_FREE_FOR_STYLED_BLOCKS = STYLED_BLOCK_TABLE_BYTES + 12 * 1024;
 
 namespace {
 uint32_t starvedGlyphCount(GfxRenderer& renderer) {
@@ -2234,18 +2585,18 @@ uint32_t starvedGlyphCount(GfxRenderer& renderer) {
 }  // namespace
 
 struct VerticalSection::BuildContext {
-  BuildContext(VerticalSection& section, const ReaderRenderSpec& spec, std::string localPath, std::string tmpHtmlPath,
-               std::string chapterDir, std::string imageBasePath)
+  BuildContext(VerticalSection& section, const ReaderRenderSpec& spec, std::string chapterDir,
+               std::string imageBasePath)
       : spec(spec),
-        localPath(std::move(localPath)),
-        tmpHtmlPath(std::move(tmpHtmlPath)),
         chapterDir(std::move(chapterDir)),
         imageBasePath(std::move(imageBasePath)),
         layout(section.renderer, spec.fontId, spec.viewportWidth, spec.viewportHeight),
         sink(layout, out, section.pageOffsets_, *section.epub, section.renderer, this->chapterDir, this->imageBasePath,
              spec.viewportWidth, spec.viewportHeight) {}
-  ~BuildContext() {
-    if (parser) destroyXmlParser(parser);
+  ~BuildContext() = default;
+  void releaseStyles() {
+    extractor.styles.setRules(nullptr, spec.embeddedStyle);
+    css.reset();
   }
   BuildContext(const BuildContext&) = delete;
   BuildContext& operator=(const BuildContext&) = delete;
@@ -2259,24 +2610,13 @@ struct VerticalSection::BuildContext {
   uint32_t starvedGlyphsAtStart = 0;
   // Glyph measurements this build's own layout took without ink data (see buildSomeMore()).
   uint32_t starvedInLayout = 0;
-  std::string localPath;
-  std::string tmpHtmlPath;
+  ChapterHtml html;  // before the extractor, whose reader holds it open
   std::string chapterDir;
   std::string imageBasePath;
   VerticalParsedText layout;
   LayoutPageSink sink;
-  std::vector<CssParser::VerticalBlockRule> blockStyles;
+  chapter_source::ChapterRules css;  // while the chapter is parsed; before the extractor, which reads them
   TextExtractor extractor;
-  std::vector<std::string> tocAnchors;
-  XML_Parser parser = nullptr;
-  HalFile htmlFile;
-  bool firstChunk = true;  // the prolog is inspected once; see XhtmlDoctype.h
-  bool parseDone = false;
-  // A slice deadline suspended the parser mid-buffer; it is resumed before more is read.
-  bool suspended = false;
-  bool suspendedOnFinalBuffer = false;
-  // Chapter HTML size, for estimatedTotalPages().
-  uint32_t totalBytes = 0;
   PageCountEstimate estimate;
 };
 
@@ -2290,9 +2630,7 @@ VerticalSection::~VerticalSection() { abandonBuild(); }
 
 void VerticalSection::abandonBuild() {
   if (!build_) return;
-  const std::string tmpHtmlPath = build_->tmpHtmlPath;
   build_.reset();  // closes both files and frees the parser
-  Storage.remove(tmpHtmlPath.c_str());
   Storage.remove(filePath.c_str());
   pageOffsets_.clear();
   pageCount = 0;
@@ -2306,20 +2644,19 @@ uint16_t VerticalSection::estimatedTotalPages() const {
   // the previous slice's count (0 on the first page).
   const auto built = static_cast<uint32_t>(pageOffsets_.size());
   const auto floor = static_cast<uint16_t>(std::min<uint32_t>(built, 60000));
-  // The parser's position, not the file's: the file runs a whole parse buffer ahead. Without a
-  // parser the parse is complete and finishBuild() is flushing the last pages.
-  const XML_Index parsed = b.parser ? XML_GetCurrentByteIndex(b.parser) : static_cast<XML_Index>(b.totalBytes);
-  if (parsed <= 0) return floor;  // parsing has not started
-  const auto read = std::min(static_cast<uint32_t>(parsed), b.totalBytes);
+  // The parser's position, not the file's: the file runs a whole parse buffer ahead.
+  const ChapterHtmlReader& reader = b.extractor.reader;
+  const uint32_t read = reader.bytesParsed();
+  if (read == 0) return floor;  // parsing has not started
   // Body bytes behind the pages laid out: the head makes no pages, and the parser runs up to a
   // layout batch (a few pages of large type) ahead of the layout.
-  const uint32_t head = std::min(b.extractor.bodyStartByte, read);
+  const uint32_t head = std::min(reader.bodyStartByte(), read);
   uint64_t laidBytes = read - head;
-  const uint32_t parsedChars = b.extractor.visibleTextOffset;
+  const uint32_t parsedChars = reader.textOffset();
   const uint32_t laidChars = b.sink.laidOutChars;
   if (laidChars > 0 && parsedChars > laidChars) laidBytes = laidBytes * laidChars / parsedChars;
-  if (b.totalBytes <= head) return floor;
-  return b.estimate.update(built, static_cast<uint32_t>(laidBytes), b.totalBytes - head, floor);
+  if (reader.totalBytes() <= head) return floor;
+  return b.estimate.update(built, static_cast<uint32_t>(laidBytes), reader.totalBytes() - head, floor);
 }
 
 bool VerticalSection::createSectionFile(const ReaderRenderSpec& spec) {
@@ -2331,10 +2668,14 @@ bool VerticalSection::createSectionFile(const ReaderRenderSpec& spec) {
 }
 
 bool VerticalSection::startBuild(const ReaderRenderSpec& spec) {
+  if (beginBuild(spec)) return true;
+  oldPages_.buildFailed();
+  return false;
+}
+
+bool VerticalSection::beginBuild(const ReaderRenderSpec& spec) {
   abandonBuild();
   const int fontId = spec.fontId;
-  const uint16_t viewportWidth = spec.viewportWidth;
-  const uint16_t viewportHeight = spec.viewportHeight;
   const uint8_t lineSpacing = spec.lineSpacingLevel;
   const bool furiganaEnabled = spec.furiganaEnabled;
   const auto vsectionsDir = epub->getCachePath() + "/vsections";
@@ -2350,8 +2691,7 @@ bool VerticalSection::startBuild(const ReaderRenderSpec& spec) {
   const uint32_t buildStartMs = millis();
   // Kept for the stale-retry decision at the end: how much headroom THIS build had to work with.
   lastBuildStartMaxAlloc_ = ESP.getMaxAllocHeap();
-  LOG_INF("VSC", "streamParseAndLayout start spine=%d free=%u maxAlloc=%u", spineIndex, ESP.getFreeHeap(),
-          lastBuildStartMaxAlloc_);
+  LOG_INF("VSC", "build start spine=%d free=%u maxAlloc=%u", spineIndex, ESP.getFreeHeap(), lastBuildStartMaxAlloc_);
   // Vertical placement measures each glyph's real ink extents (burasage, half-em pairing, the 3.8
   // squeeze deficits), and those measurements go through the font decompressor. A heap too tight for a
   // glyph group makes them fall back to nominal metrics silently, and the result is written to the
@@ -2362,67 +2702,24 @@ bool VerticalSection::startBuild(const ReaderRenderSpec& spec) {
     if (auto* fd = fcm->getDecompressor()) starvedGlyphsAtStart = fd->getStarvedGlyphCount();
   }
   const auto localPath = epub->getSpineItem(spineIndex).href;
-  const auto tmpHtmlPath = epub->getCachePath() + "/.tmp_v" + std::to_string(spineIndex) + ".html";
-
-  bool success = false;
-  for (int attempt = 0; attempt < 3 && !success; attempt++) {
-    if (attempt > 0) {
-      delay(50);
-    }
-    if (Storage.exists(tmpHtmlPath.c_str())) {
-      Storage.remove(tmpHtmlPath.c_str());
-    }
-    HalFile tmpHtml;
-    if (!Storage.openFileForWrite("VSC", tmpHtmlPath, tmpHtml)) {
-      continue;
-    }
-    // The chapter HTML is fully on SD before parsing or early rendering starts, so temporarily
-    // lend the framebuffer to InflateStream. This keeps the fast 16KB path available when the
-    // loan is held or the heap is roomy; the popup remains on the e-ink panel during the loan.
-    {
-      const bool canLendFrameBuffer = renderer.hasFrameBuffer();
-      GfxRenderer::FrameBufferLoan loan(renderer);
-      // Same reasoning as the image path above: the loan does not cover the two chunkSize heap
-      // buffers, so ask for them explicitly rather than inferring affordability from the loan.
-      constexpr size_t kFastChunk = 16384;
-      const bool useFastChunks = (canLendFrameBuffer || ESP.getMaxAllocHeap() >= 96 * 1024) &&
-                                 ESP.getMaxAllocHeap() >= 2 * kFastChunk + 4 * 1024;
-      const size_t chunkSize = useFastChunks ? kFastChunk : PARSE_BUFFER_SIZE;
-      success = epub->readItemContentsToStream(localPath, tmpHtml, chunkSize);
-    }
-    tmpHtml.close();
-    if (!success && Storage.exists(tmpHtmlPath.c_str())) {
-      Storage.remove(tmpHtmlPath.c_str());
-    }
-  }
-
-  if (!success) {
-    LOG_ERR("VSC", "Failed to stream chapter HTML");
-    return false;
-  }
-  // Diagnostic: bisecting a ~10KB drop seen between chapter start and the first paragraph flush --
-  // isolates whether it's the HTML-to-tempfile copy (zip inflate window), the ruby-tag scan, or
-  // XML_ParserCreate's own setup.
-  LOG_DBG("VSC", "after readItemContentsToStream: maxAlloc=%u", ESP.getMaxAllocHeap());
+  ChapterHtml html;
+  if (!chapter_source::openHtml(html, "VSC", *epub, spineIndex, renderer)) return false;
+  // Tells the heap that unpacking takes from what XML_ParserCreate takes.
+  LOG_DBG("VSC", "after chapter HTML open: maxAlloc=%u", ESP.getMaxAllocHeap());
 
   // Resolve image paths relative to the chapter's directory in the EPUB.
-  std::string chapterDir;
-  {
-    const size_t slash = localPath.rfind('/');
-    if (slash != std::string::npos) chapterDir = localPath.substr(0, slash + 1);
-  }
+  std::string chapterDir = chapter_source::folderOf(localPath);
   std::string imageBasePath = epub->getCachePath() + "/img_v" + std::to_string(spineIndex) + "_";
 
   // Heap, not the render task's stack: the build now outlives this call, across slices. One
-  // allocation for the objects streamParseAndLayout() used to keep on its stack.
-  build_ = makeUniqueNoThrow<BuildContext>(*this, spec, localPath, tmpHtmlPath, std::move(chapterDir),
-                                           std::move(imageBasePath));
+  // allocation for the objects of a build.
+  build_ = makeUniqueNoThrow<BuildContext>(*this, spec, std::move(chapterDir), std::move(imageBasePath));
   if (!build_) {
     LOG_ERR("VSC", "OOM: build context");
-    Storage.remove(tmpHtmlPath.c_str());
     return false;
   }
   BuildContext& b = *build_;
+  b.html = std::move(html);
   b.buildStartMs = buildStartMs;
   b.starvedGlyphsAtStart = starvedGlyphsAtStart;
 
@@ -2434,15 +2731,8 @@ bool VerticalSection::startBuild(const ReaderRenderSpec& spec) {
   // pages have been streamed out, so finishBuild() patches them by seeking back. The write mode
   // is O_RDWR (not append), so the seek-back write lands in place.
   serialization::writePod(b.out, VSECTION_FILE_VERSION);
-  serialization::writePod(b.out, fontId);
-  serialization::writePod(b.out, viewportWidth);
-  serialization::writePod(b.out, viewportHeight);
-  serialization::writePod(b.out, lineSpacing);
-  const uint8_t furiganaFlag = furiganaCacheByte(spec);
-  serialization::writePod(b.out, furiganaFlag);
-  serialization::writePod(b.out, spec.characterSpacing);
-  serialization::writePod(b.out, spec.rightMarginPx);
-  serialization::writePod(b.out, spec.bookFontsSignature);
+  section_header::Writer writer{b.out};
+  visitHeaderFields(spec, writer);
   const uint16_t pageCountPlaceholder = 0;
   const uint32_t indexOffsetPlaceholder = 0;
   serialization::writePod(b.out, pageCountPlaceholder);
@@ -2507,79 +2797,63 @@ bool VerticalSection::startBuild(const ReaderRenderSpec& spec) {
   b.sink.cancelCtx = cancelCtx_;
   b.sink.anchorOffset = anchorOffset_;
   b.sink.anchorPreviewOnly = anchorPreviewOnly_;
+  b.sink.pageShown = anchorPageShown_;
+  b.sink.targetOffset = targetOffset_;
   b.sink.seedTarget = earlyRenderFn_ ? earlyRenderTargetPage_ : -1;
   b.sink.anchorPageFn = anchorPageFn_;
   // One build only: a later startBuild() without setAnchor() lays out from the start.
   anchorOffset_ = UINT32_MAX;
+  targetOffset_ = UINT32_MAX;
   anchorPreviewOnly_ = false;
+  anchorPageShown_ = false;
   anchorPageFn_ = nullptr;
 
-  // Styled blocks (borders, start offsets, hanging indents, centering, gaps): collect the
-  // vertical-relevant selectors. Streams the on-disk CSS cache -- does NOT materialize the
-  // rule map (heap!). The table lives for the whole build (~10-15KB for a full EBPAJ book),
-  // so under heap pressure it is bounded down or skipped entirely: correct TEXT layout beats
-  // styling fidelity on a tight (X3) heap, and the release below reclaims font memory first.
-  if (epub->getCssParser()) {
-    if (ESP.getMaxAllocHeap() < 64 * 1024) {
-      if (auto* fcm = renderer.getFontCacheManager()) {
-        LOG_INF("VSC", "Low heap before styled-block collect (maxAlloc=%u); releasing font memory",
-                ESP.getMaxAllocHeap());
-        fcm->releaseAllFontMemory();
-      }
-    }
-    // Binary decision, no partial cap: the collector fills in CACHE order, so a reduced cap
-    // silently drops whichever selectors happen to sit late in the file (confirmed earlier:
-    // .k-solid boxes vanishing at a 64-entry cap). Either the full table fits, or the build
-    // runs unstyled -- text-complete and still cached, see lastBuildUnstyledForHeap_.
-    const uint32_t maxAllocNow = ESP.getMaxAllocHeap();
-    const uint32_t freeNow = ESP.getFreeHeap();
-    LOG_DBG("VSC", "styled-block table needs %u bytes contiguous (%u entries x %u); maxAlloc=%u free=%u",
-            static_cast<unsigned>(MIN_MAX_ALLOC_FOR_STYLED_BLOCKS), static_cast<unsigned>(STYLED_BLOCK_TABLE_ENTRIES),
-            static_cast<unsigned>(sizeof(CssParser::VerticalBlockRule)), maxAllocNow, freeNow);
-    if (maxAllocNow < MIN_MAX_ALLOC_FOR_STYLED_BLOCKS || freeNow < MIN_FREE_FOR_STYLED_BLOCKS) {
-      LOG_ERR("VSC", "Heap too tight for styled blocks (maxAlloc=%u, free=%u); building unstyled", maxAllocNow,
-              freeNow);
-      lastBuildUnstyledForHeap_ = true;
-    } else {
-      const CssParser::StylesheetFilter stylesheets = epub->stylesheetFilterFor(b.tmpHtmlPath, b.localPath);
-      epub->getCssParser()->collectVerticalStyles(b.blockStyles, STYLED_BLOCK_TABLE_ENTRIES, &stylesheets);
-      if (b.blockStyles.capacity() < STYLED_BLOCK_TABLE_ENTRIES) {
-        LOG_ERR("VSC", "Styled-block table refused at reserve (maxAlloc=%u); building unstyled", ESP.getMaxAllocHeap());
+  // On a low heap the chapter is laid out without the book's CSS: its text is complete, and it is kept until there is
+  // more room (see lastBuildUnstyledForHeap_).
+  chapter_source::Styles styles =
+      chapter_source::loadStyles(b.html, "VSC", *epub, spineIndex, spec, /*verticalText=*/true, renderer);
+  b.css = std::move(styles.rules);
+  switch (styles.result) {
+    case chapter_css::Result::Loaded:
+    case chapter_css::Result::LoadedInPart:
+      lastBuildUnstyledForHeap_ = styles.result == chapter_css::Result::LoadedInPart;
+      if (b.css && !b.css->empty() && chapter_css::heapLow()) {
+        b.css.reset();
         lastBuildUnstyledForHeap_ = true;
-      } else if (const size_t own = epub->getCssParser()->appendChapterVerticalStyles(b.tmpHtmlPath, b.blockStyles)) {
-        // The chapter's own <style> blocks, after the book's stylesheets.
-        LOG_DBG("VSC", "%u styled-block selectors from the chapter's <style>", static_cast<unsigned>(own));
       }
-      if (!b.blockStyles.empty()) {
-        LOG_DBG("VSC", "%u styled-block selectors active", static_cast<unsigned>(b.blockStyles.size()));
-      }
-    }
+      break;
+    case chapter_css::Result::LowMemory:
+      lastBuildUnstyledForHeap_ = true;
+      break;
+    case chapter_css::Result::Retry:
+    case chapter_css::Result::HtmlUnreadable:
+      // Saved now, the chapter would miss its styles for good. The next open tries again.
+      abandonBuild();
+      return false;
   }
+  if (lastBuildUnstyledForHeap_)
+    LOG_ERR("VSC", "Heap too tight for all CSS rules; building with %s", b.css ? "some" : "none");
 
   b.extractor.sink = &b.sink;
   b.extractor.rubyHarvest = &b.sink.rubyHarvest;
   b.extractor.generatedRubyHidden = spec.furiganaEnabled && spec.generatedRubyHidden;
-  b.extractor.blockStyles = &b.blockStyles;
+  b.extractor.styles.setRules(b.css.get(), spec.embeddedStyle);
   buildAnchors_.clear();
   b.extractor.anchors = &buildAnchors_;
-  // This spine's TOC targets (a handful: one per TOC entry pointing into the file).
-  if (const int firstToc = epub->getTocIndexForSpineIndex(spineIndex); firstToc >= 0) {
-    b.tocAnchors.reserve(8);
-    for (int i = firstToc; i < epub->getTocItemsCount(); i++) {
-      auto entry = epub->getTocItem(i);
-      if (entry.spineIndex != spineIndex) break;
-      if (!entry.anchor.empty()) b.tocAnchors.push_back(std::move(entry.anchor));
-    }
-  }
-  b.extractor.tocAnchors = &b.tocAnchors;
+  b.extractor.tocAnchors = tocAnchorsOf(*epub, spineIndex);
   // Pin every buffer that lives across the whole build to its worst case NOW, while the heap
   // is freshest -- mid-build growth (doubling alloc-copy-free) plants persistent blocks in
   // the region the per-flush transients need, shredding the largest contiguous block over the
   // chapter (observed live: maxAlloc 77K -> 4K -> abort on a novel shipped as one 238KB
   // file). The streaming cadence (SOFT_FLUSH_BYTES/SOFT_FLUSH_RUNS) keeps these worst cases
   // small; same rationale as VerticalParsedText::preallocateStream().
-  b.extractor.currentText.reserve(TextExtractor::SOFT_FLUSH_BYTES + 512);
-  b.extractor.currentRuns.reserve(TextExtractor::SOFT_FLUSH_RUNS + 8);
+  // A plain reserve() that fails restarts the device.
+  constexpr size_t textBytes = TextExtractor::SOFT_FLUSH_BYTES + 512;
+  constexpr size_t runCount = TextExtractor::SOFT_FLUSH_RUNS + 8;
+  if (TextExtractor::canAllocate(textBytes)) b.extractor.currentText.reserve(textBytes);
+  if (TextExtractor::canAllocate(runCount * sizeof(b.extractor.currentRuns[0]))) {
+    b.extractor.currentRuns.reserve(runCount);
+  }
   b.extractor.rubyBase.reserve(TextExtractor::RUBY_RESERVE_HINT);
   b.extractor.rubyAnnotation.reserve(TextExtractor::RUBY_RESERVE_HINT);
   // Initial allocation is guarded for the same reason as LayoutPageSink::writeOne()'s growth.
@@ -2600,26 +2874,16 @@ bool VerticalSection::startBuild(const ReaderRenderSpec& spec) {
       ESP.getFreeHeap() >= kInitialAnchorBytes + kOffsetHeadroom) {
     buildAnchors_.reserve(kInitialAnchorCapacity);
   }
+  constexpr size_t kInitialLinkCapacity = 16;
+  if (TextExtractor::canAllocate(kInitialLinkCapacity * sizeof(LayoutPageSink::PendingLink))) {
+    b.sink.pendingLinks.reserve(kInitialLinkCapacity);
+  }
 
-  b.parser = XML_ParserCreate(nullptr);
-  if (!b.parser) {
-    LOG_ERR("VSC", "OOM: XML parser");
+  if (!b.extractor.reader.open(b.html.path())) {
     abandonBuild();
     return false;
   }
-  LOG_DBG("VSC", "after XML_ParserCreate: maxAlloc=%u", ESP.getMaxAllocHeap());
-
-  XML_SetDefaultHandlerExpand(b.parser, TextExtractor::defaultHandler);
-  XML_SetUserData(b.parser, &b.extractor);
-  XML_SetElementHandler(b.parser, TextExtractor::startElement, TextExtractor::endElement);
-  XML_SetCharacterDataHandler(b.parser, TextExtractor::characterData);
-  b.extractor.parser = b.parser;
-
-  if (!Storage.openFileForRead("VSC", b.tmpHtmlPath, b.htmlFile)) {
-    abandonBuild();
-    return false;
-  }
-  b.totalBytes = static_cast<uint32_t>(b.htmlFile.size());
+  LOG_DBG("VSC", "after opening the reader: maxAlloc=%u", ESP.getMaxAllocHeap());
   b.starvedInLayout = starvedGlyphCount(renderer) - b.starvedGlyphsAtStart;
   return true;
 }
@@ -2631,8 +2895,9 @@ VerticalSection::BuildStep VerticalSection::buildSomeMore(const uint32_t maxMill
   const auto sliceOver = [&] {
     return maxMillis != 0 && (millis() - sliceStart >= maxMillis || (yieldNow && yieldNow()));
   };
-  b.extractor.yieldNow = maxMillis != 0 ? yieldNow : nullptr;
-  b.extractor.sliceDeadlineMs = maxMillis != 0 ? std::max<uint32_t>(1, sliceStart + maxMillis) : 0;
+  ChapterHtmlReader& reader = b.extractor.reader;
+  reader.limitSlice(maxMillis != 0 ? std::max<uint32_t>(1, sliceStart + maxMillis) : 0,
+                    maxMillis != 0 ? yieldNow : nullptr);
   // The starved-glyph counter is global: between slices the reader draws pages too (a menu, a
   // turn), and inside one the early render does. Only what this slice's layout measured counts.
   const uint32_t starvedBefore = starvedGlyphCount(renderer);
@@ -2647,69 +2912,30 @@ VerticalSection::BuildStep VerticalSection::buildSomeMore(const uint32_t maxMill
   };
 
   bool parseOk = true;
-  if (b.suspended) {
-    const XML_Status status = XML_ResumeParser(b.parser);
-    if (status == XML_STATUS_SUSPENDED) return inProgress();
-    b.suspended = false;
-    if (status == XML_STATUS_ERROR) {
-      LOG_ERR("VSC", "XML parse error at line %lu: %s", XML_GetCurrentLineNumber(b.parser),
-              XML_ErrorString(XML_GetErrorCode(b.parser)));
-      parseOk = false;
-    } else if (b.suspendedOnFinalBuffer) {
-      b.parseDone = true;
-    }
-  }
-
   // A cancelled or failed sink drops every page the rest of this file would produce, so parsing
   // on is pure waste -- and for a cancel the whole point is to hand the task back.
-  while (parseOk && !b.parseDone && !b.sink.failed) {
-    if (sliceOver()) return inProgress();
-    void* const buf = XML_GetBuffer(b.parser, PARSE_BUFFER_SIZE);
-    if (!buf) {
-      LOG_ERR("VSC", "OOM: parse buffer");
-      parseOk = false;
-      break;
+  while (parseOk && !reader.done() && !b.sink.failed) {
+    if (!reader.suspended() && sliceOver()) return inProgress();
+    switch (reader.step()) {
+      case ChapterHtmlReader::Status::More:
+      case ChapterHtmlReader::Status::Done:
+        break;
+      case ChapterHtmlReader::Status::Suspended:
+        return inProgress();
+      case ChapterHtmlReader::Status::OutOfMemory:
+        parseOk = false;
+        break;
+      case ChapterHtmlReader::Status::ReadError:
+        b.html.readFailed();
+        parseOk = false;
+        break;
+      case ChapterHtmlReader::Status::Error:
+        // The unpacked HTML may be damaged.
+        LOG_ERR("VSC", "Deleting unparseable HTML %s", b.html.path().c_str());
+        b.html.discard();
+        parseOk = false;
+        break;
     }
-    const int got = b.htmlFile.read(buf, PARSE_BUFFER_SIZE);
-    if (got < 0 || (got == 0 && b.htmlFile.available() > 0)) {
-      LOG_ERR("VSC", "File read error");
-      parseOk = false;
-      break;
-    }
-    const size_t len = static_cast<size_t>(got);
-    const int done = b.htmlFile.available() == 0;
-    if (b.firstChunk) {
-      b.firstChunk = false;
-      const auto patch = xhtml::findDoctypePatch(static_cast<const char*>(buf), len);
-      if (patch.inject) {
-        // The buffer's tail is dropped with this call; the file resumes after the old DOCTYPE.
-        // No slice deadline in here: a suspension mid-prolog would leave the DOCTYPE unsent.
-        const uint32_t deadline = b.extractor.sliceDeadlineMs;
-        b.extractor.sliceDeadlineMs = 0;
-        if (XML_ParseBuffer(b.parser, static_cast<int>(patch.keep), 0) == XML_STATUS_ERROR ||
-            XML_Parse(b.parser, xhtml::kExternalDoctype, sizeof(xhtml::kExternalDoctype) - 1, 0) == XML_STATUS_ERROR ||
-            !b.htmlFile.seek(patch.keep + patch.skip)) {
-          LOG_ERR("VSC", "XML parse error in prolog: %s", XML_ErrorString(XML_GetErrorCode(b.parser)));
-          parseOk = false;
-          break;
-        }
-        b.extractor.sliceDeadlineMs = deadline;
-        continue;
-      }
-    }
-    const XML_Status status = XML_ParseBuffer(b.parser, static_cast<int>(len), done);
-    if (status == XML_STATUS_ERROR) {
-      LOG_ERR("VSC", "XML parse error at line %lu: %s", XML_GetCurrentLineNumber(b.parser),
-              XML_ErrorString(XML_GetErrorCode(b.parser)));
-      parseOk = false;
-      break;
-    }
-    if (status == XML_STATUS_SUSPENDED) {
-      b.suspended = true;
-      b.suspendedOnFinalBuffer = done != 0;
-      return inProgress();
-    }
-    if (done) b.parseDone = true;
   }
   accountStarved();
   return finishBuild(parseOk) ? BuildStep::Done : BuildStep::Failed;
@@ -2717,16 +2943,16 @@ VerticalSection::BuildStep VerticalSection::buildSomeMore(const uint32_t maxMill
 
 bool VerticalSection::finishBuild(const bool parseOk) {
   BuildContext& b = *build_;
-  b.htmlFile.close();
-  destroyXmlParser(b.parser);
-  b.parser = nullptr;
-  b.extractor.parser = nullptr;
-  Storage.remove(b.tmpHtmlPath.c_str());
+  b.extractor.reader.close();
+  b.releaseStyles();  // no more elements: the last layout can use the memory
 
   if (!parseOk) {
     abandonBuild();
+    oldPages_.buildFailed();
     return false;
   }
+  if (b.extractor.reader.done()) b.html.readToEnd();  // a cancelled build stops before the end
+  b.html.promote();
 
   b.extractor.flushParagraph();
   b.sink.flushText(/*isFinalFlush=*/true);
@@ -2745,16 +2971,16 @@ bool VerticalSection::finishBuild(const bool parseOk) {
   }
   if (b.sink.failed) {
     abandonBuild();
+    oldPages_.buildFailed();
     return false;
   }
 
-  // OR, don't assign: the styled-block collect above may already have flagged this build
-  // (unstyled fallback under heap pressure).
   // Emergency page splits count as heap degradation too: no content is lost, but pages end at
   // arbitrary fill levels, so the same usable-now/rebuild-next-open path applies (and the same
   // rebuildingFromStale_ guard breaks the loop when a retry degrades again).
   lastBuildDroppedForHeap_ = lastBuildDroppedForHeap_ || b.layout.everDroppedForHeap() || b.layout.everSplitForHeap() ||
-                             b.extractor.droppedTextForHeap;
+                             b.extractor.droppedTextForHeap || b.sink.droppedLinkForHeap;
+  if (b.sink.droppedLinkForHeap) LOG_ERR("VSC", "Link dropped on low heap; chapter is incomplete");
   if (b.extractor.droppedTextForHeap) LOG_ERR("VSC", "Text dropped on low heap; chapter is incomplete");
   // A page drawn between slices leaves the layout unchanged; only starved measurements make it stale.
   if (b.starvedInLayout > 0) {
@@ -2764,33 +2990,33 @@ bool VerticalSection::finishBuild(const bool parseOk) {
   // Persist harvested furigana pairs; runs after the parse buffers are freed, so the
   // transient merge buffer doesn't compete with layout's peak memory.
   RubyGlossary::merge(epub->getCachePath(), b.sink.rubyHarvest);
-  LOG_INF("VSC", "streamParseAndLayout: %u ms", millis() - b.buildStartMs);
-  LOG_INF("VSC", "streamParseAndLayout end spine=%d pages=%zu free=%u", spineIndex, pageOffsets_.size(),
-          ESP.getFreeHeap());
+  LOG_INF("VSC", "build: %u ms", millis() - b.buildStartMs);
+  LOG_INF("VSC", "build end spine=%d pages=%zu free=%u", spineIndex, pageOffsets_.size(), ESP.getFreeHeap());
 
   HalFile& file = b.out;
   const auto indexOffset = static_cast<uint32_t>(file.position());
   for (const uint32_t off : pageOffsets_) {
     serialization::writePod(file, off);
   }
+  linkTableOffset_ = static_cast<uint32_t>(file.position());
+  const auto listedLinks = static_cast<uint16_t>(b.sink.listedLinkPages.size());
+  serialization::writePod(file, listedLinks);
+  for (const uint16_t page : b.sink.listedLinkPages) serialization::writePod(file, page);
   anchorTableOffset_ = static_cast<uint32_t>(file.position());
-  const auto anchorCount = static_cast<uint16_t>(buildAnchors_.size());
-  serialization::writePod(file, anchorCount);
-  for (const auto& [id, offset] : buildAnchors_) {
-    serialization::writeString(file, id);
-    serialization::writePod(file, offset);
-  }
+  const auto anchorCount = static_cast<unsigned>(buildAnchors_.size());
+  anchor_table::write(file, buildAnchors_, [](uint32_t) { return true; });
   std::vector<std::pair<std::string, uint32_t>>().swap(buildAnchors_);
 
   pageCount = static_cast<uint16_t>(pageOffsets_.size());
-  if (!file.seek(HEADER_PAGECOUNT_OFFSET)) {
+  if (!file.seek(PAGE_COUNT_SLOT)) {
     abandonBuild();
+    oldPages_.buildFailed();
     return false;
   }
   serialization::writePod(file, pageCount);
   serialization::writePod(file, indexOffset);
-  visibleChars = b.extractor.visibleTextOffset;
-  readableChars = b.extractor.readableTextChars;
+  visibleChars = b.extractor.reader.textOffset();
+  readableChars = b.extractor.reader.readableChars();
   serialization::writePod(file, visibleChars);
   serialization::writePod(file, readableChars);
   // Styling was skipped but every character is present, so the file stays valid for this and later
@@ -2799,9 +3025,7 @@ bool VerticalSection::finishBuild(const bool parseOk) {
   // which never wins while a large SD CJK font is resident.
   if (lastBuildUnstyledForHeap_ && !lastBuildDroppedForHeap_) {
     LOG_INF("VSC", "Chapter cached without block styling (text complete); styled rebuild when heap allows");
-    HalFile deg;
-    const uint32_t headroom = lastLoadMaxAlloc_ ? lastLoadMaxAlloc_ : lastBuildStartMaxAlloc_;
-    if (Storage.openFileForWrite("VSC", degradedPath(), deg)) serialization::writePod(deg, headroom);
+    best_effort_mark::write("VSC", filePath, lastLoadMaxAlloc_ ? lastLoadMaxAlloc_ : lastBuildStartMaxAlloc_);
   }
 
   // A build that dropped content on low heap produced sparse pages. Keep the file usable for
@@ -2819,9 +3043,7 @@ bool VerticalSection::finishBuild(const bool parseOk) {
     // Kept best-effort, but not for good: record the headroom this attempt had, measured where
     // the next open measures it (the cache load that precedes a build), and retry once an open
     // finds clearly more. A retry that degrades again records its own, higher, figure.
-    HalFile deg;
-    const uint32_t headroom = lastLoadMaxAlloc_ ? lastLoadMaxAlloc_ : lastBuildStartMaxAlloc_;
-    if (Storage.openFileForWrite("VSC", degradedPath(), deg)) serialization::writePod(deg, headroom);
+    best_effort_mark::write("VSC", filePath, lastLoadMaxAlloc_ ? lastLoadMaxAlloc_ : lastBuildStartMaxAlloc_);
     // The retry ALSO dropped. Comparing the retry's headroom against the failed build's was tried
     // and reverted: on a repeatable path (open book, switch to vertical) the heap is IDENTICAL each
     // time, so "did the heap improve" answered no forever and every open rebuilt the chapter --
@@ -2831,14 +3053,11 @@ bool VerticalSection::finishBuild(const bool parseOk) {
   }
   file.close();
   build_.reset();
-  if (!lastBuildDroppedForHeap_ && !lastBuildUnstyledForHeap_ && Storage.exists(degradedPath().c_str())) {
-    Storage.remove(degradedPath().c_str());
-  }
+  // Before the mark goes: old pages that come back after a power loss still need it.
+  oldPages_.discard();
+  if (!lastBuildDroppedForHeap_ && !lastBuildUnstyledForHeap_) best_effort_mark::remove(filePath);
 
-  // Last page's source position. The horizontal build logs the same number ("SCT: chapter
-  // spans"), and the two counters are supposed to agree character for character -- if these
-  // diverge by more than roughly one page's worth of text, the two parsers have drifted and
-  // cross-mode position restore is silently landing on the wrong page.
+  // The horizontal build logs the same number: both layouts count the text of a chapter the same.
   const auto lastStart = getVisibleTextOffsetForPage(static_cast<int>(pageCount) - 1);
   LOG_DBG("VSC", "Cached %u vertical pages (streamed); chapter spans %u chars, %u anchors", pageCount,
           lastStart.value_or(0), anchorCount);
@@ -2846,82 +3065,64 @@ bool VerticalSection::finishBuild(const bool parseOk) {
 }
 
 bool VerticalSection::loadSectionFile(const ReaderRenderSpec& spec, const bool retryDegraded) {
-  const int fontId = spec.fontId;
-  const uint16_t viewportWidth = spec.viewportWidth;
-  const uint16_t viewportHeight = spec.viewportHeight;
-  const uint8_t lineSpacing = spec.lineSpacingLevel;
-  const bool furiganaEnabled = spec.furiganaEnabled;
+  return section_header::withRetry([&](bool& cardFailed) { return readSectionFile(spec, retryDegraded, cardFailed); });
+}
+
+bool VerticalSection::readSectionFile(const ReaderRenderSpec& spec, const bool retryDegraded, bool& cardFailed) {
+  cardFailed = false;
   // A missing cache file is the NORMAL case here, not an error: the book-progress counter probes
   // every spine's section on each page turn, and unbuilt chapters simply don't have one yet.
   // openFileForRead would print "File does not exist" per spine per probe -- pure log spam.
   lastLoadMaxAlloc_ = ESP.getMaxAllocHeap();
+  if (retryDegraded) oldPages_.recover();
   if (!Storage.exists(filePath.c_str())) return false;
   // A best-effort cache from a low-heap build: rebuild once this open has clearly more room than
   // the build that produced it had at the same point.
-  if (retryDegraded && Storage.exists(degradedPath().c_str())) {
-    uint32_t degradedAt = 0;
-    {
-      HalFile deg;
-      if (Storage.openFileForRead("VSC", degradedPath(), deg)) serialization::readPod(deg, degradedAt);
-    }
-    if (lastLoadMaxAlloc_ >= degradedAt + DEGRADED_RETRY_MARGIN) {
-      LOG_INF("VSC", "Best-effort cache built at maxAlloc=%u; now %u, rebuilding", degradedAt, lastLoadMaxAlloc_);
-      rebuildingFromStale_ = true;  // a retry that degrades again is kept, with its own figure
-      clearCache();
-      return false;
-    }
+  if (retryDegraded && best_effort_mark::worthRetry("VSC", filePath, lastLoadMaxAlloc_) &&
+      oldPages_.setAside(lastLoadMaxAlloc_)) {
+    rebuildingFromStale_ = true;  // a retry that degrades again is kept, with its own figure
+    return false;
   }
   HalFile file;
   if (!Storage.openFileForRead("VSC", filePath, file)) {
+    cardFailed = true;
     return false;
   }
+
+  // The header check makes sure that the file is long enough for the reads below, so one that fails is a card error,
+  // which can pass. The cache may be fine and stays.
+  const auto cardError = [&](const char* what) {
+    pageOffsets_.clear();
+    file.close();
+    LOG_ERR("VSC", "Card error at the %s of the cache", what);
+    cardFailed = true;
+    return false;
+  };
 
   uint8_t version;
-  serialization::readPod(file, version);
-  if (version != VSECTION_FILE_VERSION) {
-    file.close();
-    LOG_DBG("VSC", "Version mismatch: %u vs %u", version, VSECTION_FILE_VERSION);
-    // Version 0 is the stale stamp from a build that dropped glyphs on low heap. Remember it:
-    // if the RETRY build drops again, the conditions are deterministic (same book, same heap
-    // shape) and re-stamping would rebuild the chapter on every open forever -- observed live
-    // as a ~30s "Indexing" on each open of a whole-book-in-one-file novel.
-    if (version == 0) rebuildingFromStale_ = true;
-    clearCache();
-    return false;
-  }
-
-  int cachedFontId;
-  uint16_t cachedWidth, cachedHeight;
-  uint8_t cachedLineSpacing;
-  uint8_t cachedFurigana;
-  serialization::readPod(file, cachedFontId);
-  serialization::readPod(file, cachedWidth);
-  serialization::readPod(file, cachedHeight);
-  serialization::readPod(file, cachedLineSpacing);
-  serialization::readPod(file, cachedFurigana);
-  int8_t cachedCharacterSpacing;
-  serialization::readPod(file, cachedCharacterSpacing);
-  uint16_t cachedRightMargin;
-  serialization::readPod(file, cachedRightMargin);
-  uint32_t cachedBookFonts;
-  serialization::readPod(file, cachedBookFonts);
-
-  if (cachedFontId != fontId || cachedWidth != viewportWidth || cachedHeight != viewportHeight ||
-      cachedLineSpacing != lineSpacing || cachedFurigana != furiganaCacheByte(spec) ||
-      cachedCharacterSpacing != spec.characterSpacing || cachedRightMargin != spec.rightMarginPx ||
-      cachedBookFonts != spec.bookFontsSignature) {
-    file.close();
-    LOG_DBG("VSC", "Parameter mismatch, clearing cache");
-    clearCache();
-    return false;
+  switch (section_header::read(
+      file, "VSC", HEADER_SIZE, version, [](const uint8_t v) { return v == VSECTION_FILE_VERSION; },
+      [&](section_header::Check& check) { visitHeaderFields(spec, check); })) {
+    case section_header::ReadResult::Ok:
+      break;
+    case section_header::ReadResult::CardError:
+      return cardError("header");
+    case section_header::ReadResult::Unusable:
+      file.close();
+      // Version 0 is the stale stamp from a build that dropped glyphs on low heap. Remember it:
+      // if the RETRY build drops again, the conditions are deterministic (same book, same heap
+      // shape) and re-stamping would rebuild the chapter on every open forever -- observed live
+      // as a ~30s "Indexing" on each open of a whole-book-in-one-file novel.
+      if (version == 0) rebuildingFromStale_ = true;
+      clearCache();
+      return false;
   }
 
   uint16_t cachedPageCount;
   uint32_t indexOffset;
-  serialization::readPod(file, cachedPageCount);
-  serialization::readPod(file, indexOffset);
-  serialization::readPod(file, visibleChars);
-  serialization::readPod(file, readableChars);
+  if (!serialization::readPods(file, cachedPageCount, indexOffset, visibleChars, readableChars)) {
+    return cardError("page count");
+  }
 
   pageOffsets_.clear();
   loadedPageIndex_ = -1;
@@ -2937,34 +3138,39 @@ bool VerticalSection::loadSectionFile(const ReaderRenderSpec& spec, const bool r
 
   if (cachedPageCount > 0) {
     const size_t indexBytes = static_cast<size_t>(cachedPageCount) * sizeof(uint32_t);
-    if (indexOffset > file.fileSize() || file.fileSize() - indexOffset < indexBytes || !file.seek(indexOffset)) {
+    if (indexOffset > file.fileSize() || file.fileSize() - indexOffset < indexBytes) {
       file.close();
       LOG_ERR("VSC", "Bad page index offset in cache");
       clearCache();
       return false;
     }
     pageOffsets_.resize(cachedPageCount);
-    const size_t want = static_cast<size_t>(cachedPageCount) * sizeof(uint32_t);
-    const size_t got = file.read(reinterpret_cast<uint8_t*>(pageOffsets_.data()), want);
-    if (got != want) {
-      pageOffsets_.clear();
-      file.close();
-      LOG_ERR("VSC", "Truncated page index in cache");
-      clearCache();
-      return false;
+    if (!file.seek(indexOffset) ||
+        file.read(reinterpret_cast<uint8_t*>(pageOffsets_.data()), indexBytes) != static_cast<int>(indexBytes)) {
+      return cardError("page index");
     }
   }
 
+  linkTableOffset_ = indexOffset + static_cast<uint32_t>(cachedPageCount) * sizeof(uint32_t);
+  uint16_t listedLinks = 0;
+  if (linkTableOffset_ + sizeof(listedLinks) > file.fileSize()) {
+    pageOffsets_.clear();
+    file.close();
+    LOG_ERR("VSC", "Truncated link table in cache");
+    clearCache();
+    return false;
+  }
+  if (!file.seek(linkTableOffset_) || !serialization::readPod(file, listedLinks)) return cardError("link table");
+  anchorTableOffset_ = linkTableOffset_ + sizeof(listedLinks) + listedLinks * sizeof(uint16_t);
   file.close();
   pageCount = cachedPageCount;
-  anchorTableOffset_ = indexOffset + static_cast<uint32_t>(cachedPageCount) * sizeof(uint32_t);
   LOG_DBG("VSC", "Opened cache: %u vertical pages (index only, %u bytes resident)", pageCount,
           static_cast<unsigned>(pageOffsets_.size() * sizeof(uint32_t)));
   return true;
 }
 
 bool VerticalSection::clearCache() const {
-  if (Storage.exists(degradedPath().c_str())) Storage.remove(degradedPath().c_str());
+  oldPages_.cacheCleared();
   if (!Storage.exists(filePath.c_str())) {
     return true;
   }
@@ -2976,67 +3182,111 @@ bool VerticalSection::clearCache() const {
   return true;
 }
 
+bool VerticalSection::textMayBeIncomplete() const {
+  return lastBuildDroppedForHeap_ || (!oldPages_.held() && best_effort_mark::exists(filePath));
+}
+
 std::optional<uint32_t> VerticalSection::getVisibleTextOffsetForPage(const int page) const {
   if (page < 0 || page >= static_cast<int>(pageOffsets_.size())) return std::nullopt;
   // Already resident: the loaded page carries the value, no SD access at all. This is the
   // common case (the reader asks about the page it is showing, on every progress save).
   if (loadedPageIndex_ == page) return loadedPage_.visibleTextOffset;
+  uint32_t offset = 0;
+  if (build_) {
+    // Through the handle the layout writes with, as in getPage().
+    HalFile& out = build_->out;
+    if (!build_->sink.flushPages()) return std::nullopt;
+    const size_t endPos = out.position();
+    out.flush();
+    const bool ok = out.seek(pageOffsets_[static_cast<size_t>(page)]) &&
+                    out.read(reinterpret_cast<uint8_t*>(&offset), sizeof(offset)) == static_cast<int>(sizeof(offset));
+    if (!out.seek(endPos)) {
+      LOG_ERR("VSC", "Failed to seek back to build position after offset read-back");
+      build_->sink.failed = true;
+      return std::nullopt;
+    }
+    return ok ? std::optional<uint32_t>(offset) : std::nullopt;
+  }
   HalFile file;
   if (!Storage.openFileForRead("VSC", filePath, file)) return std::nullopt;
   if (!file.seek(pageOffsets_[static_cast<size_t>(page)])) return std::nullopt;
-  uint32_t offset = 0;
   if (file.read(reinterpret_cast<uint8_t*>(&offset), sizeof(offset)) != static_cast<int>(sizeof(offset))) {
     return std::nullopt;
   }
   return offset;
 }
 
-std::optional<int> VerticalSection::getPageForAnchor(const std::string& anchor) const {
-  if (anchor.empty() || anchorTableOffset_ == 0 || pageCount == 0) return std::nullopt;
+bool VerticalSection::loadSectionFootnotes(std::vector<std::pair<uint16_t, FootnoteEntry>>& out) const {
+  out.clear();
+  if (build_ || linkTableOffset_ == 0 || pageCount == 0) return false;
   HalFile file;
-  if (!Storage.openFileForRead("VSC", filePath, file) || !file.seek(anchorTableOffset_)) return std::nullopt;
-  // A short read is a truncated cache: fail rather than resolve the anchor to offset 0.
+  if (!Storage.openFileForRead("VSC", filePath, file) || !file.seek(linkTableOffset_)) return false;
   uint16_t count = 0;
-  if (!serialization::readPod(file, count)) return std::nullopt;
-  std::string id;
+  if (!serialization::readPod(file, count) || count > MAX_LINKS_PER_CHAPTER) return false;
+  if (count == 0) return true;
+  std::vector<VerticalPageLink> links;  // of the page read last
+  const size_t bytes = count * sizeof(out[0]);
+  if (!TextExtractor::canAllocate(bytes)) {
+    LOG_ERR("VSC", "Link list needs %u bytes, maxAlloc=%u", static_cast<unsigned>(bytes), ESP.getMaxAllocHeap());
+    return false;
+  }
+  out.reserve(count);
+  // One table entry per link, so a page with several is named several times in a row.
+  int lastPage = -1;
   for (uint16_t i = 0; i < count; i++) {
-    uint32_t offset = 0;
-    if (!serialization::readString(file, id) || !serialization::readPod(file, offset)) return std::nullopt;
-    if (id == anchor) {
-      return getPageForVisibleTextOffset(offset & ~ANCHOR_BEFORE_IMAGE, (offset & ANCHOR_BEFORE_IMAGE) != 0);
+    uint16_t page = 0;
+    if (!file.seek(linkTableOffset_ + sizeof(count) + i * sizeof(page)) || !serialization::readPod(file, page) ||
+        page >= pageOffsets_.size()) {
+      break;
+    }
+    if (page == lastPage) continue;
+    lastPage = page;
+    if (!file.seek(pageOffsets_[page] + sizeof(VerticalPage::visibleTextOffset)) ||
+        readLinks(file, links) != ReadResult::Ok) {
+      break;
+    }
+    for (VerticalPageLink& link : links) {
+      if (link.continued || link.entry.number[0] == '\0' || out.size() >= count) continue;
+      out.emplace_back(page, std::move(link.entry));
     }
   }
-  return std::nullopt;
+  if (out.size() == count) return true;
+  out.clear();  // the next menu or panel tries again
+  return false;
+}
+
+std::optional<int> VerticalSection::findAnchor(const std::string& anchor) const {
+  if (anchor.empty() || anchorTableOffset_ == 0 || pageCount == 0) return std::nullopt;
+  std::optional<uint32_t> place;
+  {
+    HalFile file;
+    if (!Storage.openFileForRead("VSC", filePath, file)) return std::nullopt;
+    anchor_table::forEach<uint32_t>(file, anchorTableOffset_, [&](const std::string& id, const uint32_t offset) {
+      if (id == anchor) place = offset;
+      return !place;
+    });
+  }
+  return place ? pageOfAnchor(*place) : std::nullopt;
+}
+
+std::optional<int> VerticalSection::pageOfAnchor(const uint32_t place) const {
+  return getPageForVisibleTextOffset(place & ~ANCHOR_BEFORE_IMAGE, (place & ANCHOR_BEFORE_IMAGE) != 0);
 }
 
 void VerticalSection::findAnchorPages(const std::vector<std::string>& anchors, std::vector<int>& pages) const {
   pages.assign(anchors.size(), -1);
   if (anchors.empty() || anchorTableOffset_ == 0 || pageCount == 0) return;
-  // Offsets first, pages after: getPageForVisibleTextOffset() reads the file too.
-  std::vector<uint32_t> offsets(anchors.size(), UINT32_MAX);
+  // Places first, pages after: getPageForVisibleTextOffset() reads the file too.
+  std::vector<uint32_t> places(anchors.size(), UINT32_MAX);
   {
     HalFile file;
-    if (!Storage.openFileForRead("VSC", filePath, file) || !file.seek(anchorTableOffset_)) return;
-    uint16_t count = 0;
-    if (!serialization::readPod(file, count)) return;
-    std::string id;
-    size_t unresolved = anchors.size();
-    for (uint16_t n = 0; n < count && unresolved > 0; n++) {
-      uint32_t offset = 0;
-      if (!serialization::readString(file, id) || !serialization::readPod(file, offset)) break;
-      for (size_t i = 0; i < anchors.size(); i++) {
-        if (offsets[i] == UINT32_MAX && id == anchors[i]) {
-          offsets[i] = offset;
-          unresolved--;
-        }
-      }
-    }
+    if (!Storage.openFileForRead("VSC", filePath, file)) return;
+    anchor_table::forEach<uint32_t>(file, anchorTableOffset_, [&](const std::string& id, const uint32_t offset) {
+      return anchor_table::resolve(id, offset, anchors, places, UINT32_MAX) > 0;
+    });
   }
   for (size_t i = 0; i < anchors.size(); i++) {
-    if (offsets[i] == UINT32_MAX) continue;
-    const auto page =
-        getPageForVisibleTextOffset(offsets[i] & ~ANCHOR_BEFORE_IMAGE, (offsets[i] & ANCHOR_BEFORE_IMAGE) != 0);
-    if (page) pages[i] = *page;
+    if (places[i] != UINT32_MAX) pages[i] = pageOfAnchor(places[i]).value_or(-1);
   }
 }
 
@@ -3089,7 +3339,6 @@ bool VerticalSection::abandonBuildKeepingPage(const int pageIndex, VerticalPage&
     kept = true;
   }
   if (build_) {
-    const std::string tmpHtmlPath = build_->tmpHtmlPath;
     build_.reset();                           // closes (and so flushes) the section file, frees the parser
     if (!kept) loadedPage_ = VerticalPage();  // another page's buffers must not sit beside the read
     if (!kept && pageIndex >= 0 && pageIndex < static_cast<int>(pageOffsets_.size())) {
@@ -3098,7 +3347,6 @@ bool VerticalSection::abandonBuildKeepingPage(const int pageIndex, VerticalPage&
         kept = readPage(file, page) == ReadResult::Ok;
       }
     }
-    Storage.remove(tmpHtmlPath.c_str());
     Storage.remove(filePath.c_str());
   }
   pageOffsets_.clear();
@@ -3107,13 +3355,29 @@ bool VerticalSection::abandonBuildKeepingPage(const int pageIndex, VerticalPage&
   return kept;
 }
 
+bool VerticalSection::buildBroken() const { return build_ && build_->sink.failed; }
+
 const VerticalPage* VerticalSection::getPage() const { return getPage(currentPage); }
 
+void VerticalSection::readNextPageStart(HalFile& file, const int pageIndex, VerticalPage& page) const {
+  page.nextPageTextOffset = UINT32_MAX;
+  const auto next = static_cast<size_t>(pageIndex) + 1;
+  uint32_t offset = 0;
+  if (next < pageOffsets_.size() && file.seek(pageOffsets_[next]) && serialization::readPod(file, offset)) {
+    page.nextPageTextOffset = offset;
+  }
+}
+
 const VerticalPage* VerticalSection::getPage(int pageIndex) const {
+  lastReadHeapRefused_ = false;  // an earlier refusal must not explain this read's failure
   if (pageIndex < 0 || pageIndex >= static_cast<int>(pageOffsets_.size())) {
     return nullptr;
   }
   if (pageIndex == loadedPageIndex_) {
+    // Read while it was the last page written: the next page's start is known once that page is.
+    if (loadedPage_.nextPageTextOffset == UINT32_MAX && static_cast<size_t>(pageIndex) + 1 < pageOffsets_.size()) {
+      loadedPage_.nextPageTextOffset = getVisibleTextOffsetForPage(pageIndex + 1).value_or(UINT32_MAX);
+    }
     return &loadedPage_;
   }
 
@@ -3133,6 +3397,7 @@ const VerticalPage* VerticalSection::getPage(int pageIndex) const {
       return nullptr;
     }
     result = readPage(out, loadedPage_);
+    readNextPageStart(out, pageIndex, loadedPage_);
     if (!out.seek(endPos)) {
       LOG_ERR("VSC", "Failed to seek back to build position after page read-back");
       build_->sink.failed = true;  // the write cursor is lost; the next slice fails the build cleanly
@@ -3148,6 +3413,7 @@ const VerticalPage* VerticalSection::getPage(int pageIndex) const {
       return nullptr;
     }
     result = readPage(file, loadedPage_);
+    readNextPageStart(file, pageIndex, loadedPage_);
     file.close();
   }
   // Tell the reader whether a nullptr means "transient low heap, keep the cache" or a genuine

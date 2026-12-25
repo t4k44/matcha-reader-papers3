@@ -7,6 +7,9 @@
 #include <vector>
 
 #include "Epub.h"
+#include "FootnoteEntry.h"
+#include "OldChapterPages.h"
+#include "PagedChapter.h"
 #include "ReaderRenderSpec.h"
 #include "VerticalParsedText.h"
 
@@ -22,15 +25,18 @@ class HalFile;
 //     batch of laid-out pages is serialized to the cache file immediately and freed.
 //   - loadSectionFile() reads only the header + a per-page offset table (4 bytes/page).
 //   - getPage() loads the one requested page from SD on demand into a single-page cache.
-class VerticalSection {
+class VerticalSection final : public PagedChapter {
   std::shared_ptr<Epub> epub;
   const int spineIndex;
   GfxRenderer& renderer;
   std::string filePath;
+  OldChapterPages oldPages_{filePath};
 
   // File offset of each serialized page record within the cache file.
   std::vector<uint32_t> pageOffsets_;
-  // File offset of the anchor table (id -> visible text offset), right after the page index.
+  // File offset of the link table (the page of each link in the chapter's list), right after the
+  // page index, and of the anchor table (id -> visible text offset) after it.
+  uint32_t linkTableOffset_ = 0;
   uint32_t anchorTableOffset_ = 0;
   // Filled by the build's parser, written after the page index, then released.
   std::vector<std::pair<std::string, uint32_t>> buildAnchors_;
@@ -49,19 +55,22 @@ class VerticalSection {
   // result; the render task is covered by the lock it renders under.
   mutable VerticalPage loadedPage_;
   mutable int loadedPageIndex_ = -1;
+  // The page for a place in the anchor table.
+  std::optional<int> pageOfAnchor(uint32_t place) const;
+  void readNextPageStart(HalFile& file, int pageIndex, VerticalPage& page) const;
   // Set by getPage() when its last read failed because the glyph vector could not be reserved
   // on a low heap (the on-disk record is fine). Lets the reader retry later instead of clearing
   // a valid cache. See lastReadHeapRefused().
   mutable bool lastReadHeapRefused_ = false;
 
-  // Set by streamParseAndLayout when the layout dropped chars/glyphs on low heap. The pages that
+  // Set by finishBuild() when the layout dropped chars/glyphs on low heap. The pages that
   // made it to disk are readable (this session keeps working), but createSectionFile stamps the
   // file with version 0 so the next open sees a version mismatch and rebuilds the chapter --
   // instead of the truncation living on disk as a permanently sparse chapter.
   bool lastBuildDroppedForHeap_ = false;
-  // Set when only the styled-block table was skipped. The chapter's TEXT is complete; the book's
-  // own block styling is not. Kept apart from lastBuildDroppedForHeap_ because the two differ in
-  // kind: this one is cosmetic and must not be reported, or cached, as lost content.
+  // Set when the book's CSS rules did not all fit. The chapter's TEXT is complete; its styling is not. Kept apart from
+  // lastBuildDroppedForHeap_ because the two differ in kind: this one is cosmetic and must not be reported, or cached,
+  // as lost content.
   bool lastBuildUnstyledForHeap_ = false;
   // Set by loadSectionFile when the on-disk cache carried the version-0 stale stamp (a prior
   // build dropped glyphs). If THIS build drops again, createSectionFile keeps the best-effort
@@ -79,7 +88,9 @@ class VerticalSection {
   // See setAnchor().
   uint32_t anchorOffset_ = UINT32_MAX;
   bool anchorPreviewOnly_ = false;
+  bool anchorPageShown_ = false;
   void (*anchorPageFn_)(void*, int) = nullptr;
+  uint32_t targetOffset_ = UINT32_MAX;  // see setTargetOffset()
   // See requestPageDuringBuild(). Written by the loop() task, read by the build on the
   // render task; -1 = no pending request.
   std::atomic<int> buildPageRequest_{-1};
@@ -93,19 +104,14 @@ class VerticalSection {
   const void* cancelCtx_ = nullptr;
   bool lastBuildCancelled_ = false;
 
-  // The state of a build in progress (see startBuild()): what streamParseAndLayout() once held
+  // The state of a build in progress (see startBuild()): what a build holds
   // on the stack, kept between buildSomeMore() slices. Null when no build is running.
   struct BuildContext;
   std::unique_ptr<BuildContext> build_;
   bool finishBuild(bool parseOk);
+  bool beginBuild(const ReaderRenderSpec& spec);
 
  public:
-  uint16_t pageCount = 0;
-  int currentPage = 0;
-  // Chapter text totals, 0 until the chapter is laid out to its end. See Section.
-  uint32_t visibleChars = 0;
-  uint32_t readableChars = 0;
-
   // Both out of line: BuildContext is only complete in the .cpp. The destructor abandons a build
   // that is still running.
   explicit VerticalSection(const std::shared_ptr<Epub>& epub, int spineIndex, GfxRenderer& renderer);
@@ -129,10 +135,19 @@ class VerticalSection {
   // as the early-render hook) gets the real anchor page index and moves pending requests from
   // the early target estimate onto it. With previewOnly, the build skips the text before the anchor, draws the
   // anchor page through the early-render hook at the target index, and stops: a quick first
-  // page, before the full build lays out the same page again.
-  void setAnchor(uint32_t offset, bool previewOnly, void (*pageFn)(void*, int)) {
+  // page, before the full build lays out the same page again. `pageShown`: the preview drew its page.
+  void setAnchor(uint32_t offset, bool previewOnly, void (*pageFn)(void*, int), bool pageShown = false) {
     anchorOffset_ = offset;
     anchorPreviewOnly_ = previewOnly;
+    anchorPageShown_ = pageShown;
+    anchorPageFn_ = pageFn;
+  }
+
+  // Finds the page holding the chapter text offset `offset` while the next startBuild() lays out
+  // normally. Until then page requests wait, and `pageFn` gets the page as in setAnchor(). It is not
+  // called when the last page holds the offset without starting at it: only a later page would show that.
+  void setTargetOffset(uint32_t offset, void (*pageFn)(void*, int)) {
+    targetOffset_ = offset;
     anchorPageFn_ = pageFn;
   }
 
@@ -169,10 +184,9 @@ class VerticalSection {
 
   // furiganaEnabled is part of the cache key: the column gap only has to clear ruby when ruby is
   // drawn, so turning furigana off tightens the columns and the chapter must be re-laid out.
-  // retryDegraded: the foreground open may discard a best-effort cache for a rebuild (see
-  // degradedPath()); probes and background warms leave it alone.
-  // The same spec the horizontal Section takes. Vertical reads fontId, the viewport,
-  // lineSpacingLevel, furiganaEnabled and characterSpacing from it; all five are the cache key.
+  // retryDegraded: the foreground open may set a best-effort cache aside for a rebuild (see
+  // BestEffortMark.h, OldChapterPages.h); probes and background warms leave it alone.
+  // The same spec the horizontal Section takes. The values that vertical text reads are the cache key.
   bool loadSectionFile(const ReaderRenderSpec& spec, bool retryDegraded = false);
   // A whole chapter in one call: startBuild(), then buildSomeMore() until it is done.
   bool createSectionFile(const ReaderRenderSpec& spec);
@@ -186,9 +200,13 @@ class VerticalSection {
   bool startBuild(const ReaderRenderSpec& spec);
   // `yieldNow`, when given, is polled during the slice; true ends it early (input is waiting).
   BuildStep buildSomeMore(uint32_t maxMillis, bool (*yieldNow)() = nullptr);
-  bool isBuilding() const { return static_cast<bool>(build_); }
+  bool isBuilding() const override { return static_cast<bool>(build_); }
+  // There are no partial files here: a build that is cut short saves nothing.
+  bool mayHaveMorePages() const override { return isBuilding(); }
+  // The running build lost its file, so its next step fails.
+  bool buildBroken() const;
   // Total pages: exact once built, estimated from the HTML parsed so far while building.
-  uint16_t estimatedTotalPages() const;
+  uint16_t estimatedTotalPages() const override;
   // Drops a running build and its partial file; the next load rebuilds the chapter.
   void abandonBuild();
   // abandonBuild(), keeping one page it already wrote. The page is read back after the build's
@@ -203,9 +221,12 @@ class VerticalSection {
     loadedPageIndex_ = -1;
   }
   bool clearCache() const;
-  // Sidecar marking the cache as a best-effort low-heap build; holds lastLoadMaxAlloc_ of that open.
-  std::string degradedPath() const { return filePath + ".deg"; }
-  static constexpr uint32_t DEGRADED_RETRY_MARGIN = 16 * 1024;
+  // Pages of an earlier layout wait to be replaced. When the new layout fails, dropping this section puts them back.
+  bool hasOldPages() const { return oldPages_.held(); }
+  // One try at loadSectionFile(). cardFailed is set when the card failed, so the file itself may be fine.
+  bool readSectionFile(const ReaderRenderSpec& spec, bool retryDegraded, bool& cardFailed);
+  // The chapter may miss text: this build dropped some on a low heap, or a best-effort cache was loaded.
+  bool textMayBeIncomplete() const;
   uint32_t lastLoadMaxAlloc_ = 0;  // largest free block when the cache load that preceded a build ran
 
   // Position of a page's first character within the chapter's visible character data, in the
@@ -217,20 +238,23 @@ class VerticalSection {
   // table that loadSectionFile already keeps, which costs ~9 four-byte reads on a 500-page
   // chapter and, unlike a second index, nothing at all during the build -- where this layout
   // is already fighting for every contiguous KB.
-  std::optional<uint32_t> getVisibleTextOffsetForPage(int page) const;
+  std::optional<uint32_t> getVisibleTextOffsetForPage(int page) const override;
 
   // The page holding `offset`: the last page whose own offset is <= it. nullopt if the chapter
   // has no pages or the records cannot be read.
   // preferFirstAtOffset: of several pages starting exactly at `offset` (image pages add no
   // characters, so they share the start of the text page after them), the first instead.
-  std::optional<int> getPageForVisibleTextOffset(uint32_t offset, bool preferFirstAtOffset = false) const;
+  std::optional<int> getPageForVisibleTextOffset(uint32_t offset, bool preferFirstAtOffset = false) const override;
 
   // The page holding the element with this id (a TOC or footnote target), through the anchor table
   // written after the page index. nullopt if the chapter has no such anchor.
-  std::optional<int> getPageForAnchor(const std::string& anchor) const;
-  // getPageForAnchor() for several ids in one pass over the anchor table: pages[i] is the page of
+  std::optional<int> findAnchor(const std::string& anchor) const override;
+  // findAnchor() for several ids in one pass over the anchor table: pages[i] is the page of
   // anchors[i], or -1 if the chapter has no such anchor.
-  void findAnchorPages(const std::vector<std::string>& anchors, std::vector<int>& pages) const;
+  void findAnchorPages(const std::vector<std::string>& anchors, std::vector<int>& pages) const override;
+  // The chapter's links with the page each starts on, as Section::loadSectionFootnotes(). False, and an
+  // empty list, while the chapter is still being laid out or when the list could not be read now.
+  bool loadSectionFootnotes(std::vector<std::pair<uint16_t, FootnoteEntry>>& out) const override;
   const VerticalPage* getPage() const;
   const VerticalPage* getPage(int pageIndex) const;
   // True when the most recent getPage() returned nullptr only because the page's glyph vector

@@ -93,6 +93,10 @@ class GfxRenderer {
   // The SD font a string measured under `fontId` actually resolves to: that font, or the SD
   // fallback registered for a built-in primary. See the definition for why this matters.
   SdCardFont* sdFontForWarmup(int fontId) const;
+  // Fills the advance table of `font` (null for a vector fontId), then the companion's when `font`
+  // lacks a character of the text.
+  void warmAdvances(SdCardFont* font, int fontId, const char* const* segments, const size_t* segmentLens,
+                    size_t segmentCount, bool includeSpace, bool includeHyphen, uint8_t styleMask) const;
   SdCardFont* fallbackSdFont_ = nullptr;
   // TTF (vector) fonts: rebuilt per page by ensureSdCardFontReady(). Mutable for
   // the same reason as sdCardFonts_ (const layout path triggers a rebuild).
@@ -194,10 +198,10 @@ class GfxRenderer {
   int rawSpaceWidth(int fontId, EpdFontFamily::Style style, int8_t letterSpacing) const;
   int rawSpaceAdvance(int fontId, uint32_t leftCp, uint32_t rightCp, EpdFontFamily::Style style,
                       int8_t letterSpacing) const;
-  int rawKerning(int fontId, uint32_t leftCp, uint32_t rightCp, EpdFontFamily::Style style, int8_t tracking) const;
+  int rawKerning(int fontId, uint32_t leftCp, uint32_t rightCp, EpdFontFamily::Style style) const;
   bool rawGlyphMetrics(int fontId, uint32_t cp, EpdFontFamily::Style style, int* left, int* width, int* top,
                        int* height) const;
-  // Rotated draw of a FaceScale font: the scaled walk turned through 90 degrees.
+  // Rotated draw: the scaled walk turned through 90 degrees. Clockwise text always takes it.
   void drawTextRotatedScaled(int fontId, int x, int y, const char* text, bool black, EpdFontFamily::Style style,
                              bool clockwise, FaceScale scale) const;
 
@@ -229,8 +233,6 @@ class GfxRenderer {
   // fonts.
   void ensureSdGlyphsResident(int fontId, const char* text, EpdFontFamily::Style style, bool metadataOnly) const;
 
-  void renderChar(const EpdFontFamily& fontFamily, uint32_t cp, int* x, int* y, bool pixelState,
-                  EpdFontFamily::Style style) const;
   void freeBwBufferChunks();
   template <Color color>
   void drawPixelDither(int x, int y) const;
@@ -305,7 +307,6 @@ class GfxRenderer {
   // on-demand glyphMissHandler path made indexing do a seek+read per missing glyph.
   void setFallbackSdFont(SdCardFont* font) { fallbackSdFont_ = font; }
   SdCardFont* getFallbackSdFont() const { return fallbackSdFont_; }
-  void clearSdCardFonts() { sdCardFonts_.clear(); }
   const std::map<int, SdCardFont*>& getSdCardFonts() const { return sdCardFonts_; }
   bool isSdCardFont(int fontId) const { return sdCardFonts_.count(fontId) > 0; }
   // TTF (vector) fonts rendered via TtfEpdFont/FreeInkFont. Registered like an
@@ -317,12 +318,22 @@ class GfxRenderer {
   // unregister a font before they free or reload it.
   void unregisterTtfFont(int fontId);
   // The copy of `fontId`'s vector face at `scale` (8.8), or nullptr to draw the scaled bitmap.
-  TtfEpdFont* sizedVectorFace(int fontId, uint16_t scale) const;
+  // A side of an EpdGlyph is at most 255 pixels. The default limit keeps every glyph below that;
+  // a caller that checks the glyph's size itself can pass a higher one.
+  TtfEpdFont* sizedVectorFace(int fontId, uint16_t scale, uint16_t maxPointSize = 96) const;
   const std::map<int, TtfEpdFont*>& getTtfFonts() const { return ttfFonts_; }
   // True when this id is backed by a vector (TTF/OTF) face, whose glyphs are rasterized on
   // demand rather than held in a resident table. Measurement has to resolve those through
   // getGlyph() or it prices them from whatever fallback is resident instead.
   bool isVectorFont(const int fontId) const { return ttfFonts_.find(fontId) != ttfFonts_.end(); }
+  // Whether layout measures text in fontId through an SD advance table, its own or that of a .cpfont
+  // companion: ensureSdCardFontReady() must then see the text first.
+  bool measuresFromSdTable(const int fontId) const {
+    return isSdCardFont(fontId) || (fallbackSdFont_ != nullptr && isVectorFont(fontId));
+  }
+  // Whether fontId's own face covers cp. Fallback fonts are left out: a cached layout is keyed by fontId
+  // only, so it must not depend on them. Bitmap and SD fonts answer from coverage tables in RAM.
+  bool ownFaceHasCodepoint(int fontId, uint32_t cp, EpdFontFamily::Style style = EpdFontFamily::REGULAR) const;
   // Ruby (furigana) size relative to its base text, 8.8 fixed point; 128 is half (the JLREQ size).
   // The reader sets it from its render spec, which keys the section caches on it, so layout and
   // drawing read the same value.
@@ -355,10 +366,6 @@ class GfxRenderer {
     const auto it = faceScales_.find(fontId);
     return it == faceScales_.end() ? FaceScale{} : it->second;
   }
-  void clearFallbackFonts() {
-    fallbackFontMap_.clear();
-    fallbackScaleMap_.clear();
-  }
   void clearFallbackFont(int primaryFontId) {
     fallbackFontMap_.erase(primaryFontId);
     fallbackScaleMap_.erase(primaryFontId);
@@ -366,11 +373,6 @@ class GfxRenderer {
   FallbackScale fallbackScaleFor(int primaryFontId) const {
     const auto it = fallbackScaleMap_.find(primaryFontId);
     return it == fallbackScaleMap_.end() ? FallbackScale{} : it->second;
-  }
-  // The fallback font id registered for a primary, 0 when none.
-  int fallbackFontFor(int primaryFontId) const {
-    const auto it = fallbackFontMap_.find(primaryFontId);
-    return it == fallbackFontMap_.end() ? 0 : it->second;
   }
 
   // Ensure SD card font glyph data is loaded for the given text. Called from layout code
@@ -460,6 +462,8 @@ class GfxRenderer {
   // DirectPixelWriter images; drawBitmap and other image paths write the LSB plane only.
   void beginGrayPairTarget(uint8_t* lsb, uint8_t* msb, int rows) const;
   uint8_t* getGrayPairMsb() const { return _grayPairMsb; }
+  // While a gray pair is the target: marks a light gray pixel, which the LSB plane leaves alone.
+  void markMsbPlaneOnly(int x, int y) const;
 #endif
   void endStripTarget() const;
 
@@ -578,11 +582,9 @@ class GfxRenderer {
   /// snapped separately and then added as integers.
   int getSpaceAdvance(int fontId, uint32_t leftCp, uint32_t rightCp, EpdFontFamily::Style style,
                       int8_t letterSpacing = 0) const;
-  /// Returns the kerning adjustment between two adjacent codepoints, plus optional per-glyph
-  /// tracking. letterSpacing (CSS letter-spacing) and the reader's character-spacing setting are
-  /// the two sources of that delta; callers combine them and pass one value.
-  int getKerning(int fontId, uint32_t leftCp, uint32_t rightCp, EpdFontFamily::Style style,
-                 int8_t letterSpacing = 0) const;
+  /// Returns the kerning adjustment between two adjacent codepoints. Letter spacing is not part of it:
+  /// a word's width already holds the spacing after its last letter.
+  int getKerning(int fontId, uint32_t leftCp, uint32_t rightCp, EpdFontFamily::Style style) const;
   /// mode Layout measures as line breaking reserves; Rendered resolves glyphs exactly as the draw
   /// loops do, so a reservation matches drawn ink (see getRenderAdvanceX).
   int getTextAdvanceX(int fontId, const char* text, EpdFontFamily::Style style, int8_t letterSpacing = 0,
@@ -628,6 +630,8 @@ class GfxRenderer {
   // `shapedText`: `text` may hold shaping tokens; other text skips token handling.
   void drawVisualText(int fontId, int resolvedFontId, int x, int y, const char* text, bool shapedText, bool black,
                       EpdFontFamily::Style style, int8_t tracking) const;
+  // Advance (12.4) of a glyph the font's own table has none for, from the font that draws it; 0 when unknown.
+  int32_t borrowedAdvance(const EpdFontFamily& font, uint32_t cp, EpdFontFamily::Style style) const;
   int measureVisualText(int resolvedFontId, const char* text, bool shapedText, EpdFontFamily::Style style,
                         int8_t tracking, TextMeasureMode mode) const;
 
@@ -656,7 +660,8 @@ class GfxRenderer {
   std::vector<std::string> wrappedText(int fontId, const char* text, int maxWidth, int maxLines,
                                        EpdFontFamily::Style style = EpdFontFamily::REGULAR) const;
 
-  // Helper for drawing rotated text (90 degrees clockwise, for side buttons)
+  // Text turned 90 degrees clockwise, for short labels such as the side button hints. It leaves combining marks
+  // out, does not shape complex scripts, and does not batch-load SD glyphs: each missing one is a card read.
   void drawTextRotated90CW(int fontId, int x, int y, const char* text, bool black = true,
                            EpdFontFamily::Style style = EpdFontFamily::REGULAR) const;
   void drawTextRotated90CCW(int fontId, int x, int y, const char* text, bool black = true,
@@ -671,22 +676,15 @@ class GfxRenderer {
   // ParsedText::prepareDropCap, which derives inkTop from the ascender and the top bearing) --
   // adding them here as well would shift every drop cap by its own bearing twice.
   //
-  // Integer nearest-neighbour block replication: each source pixel becomes a scale x scale
-  // square. It needs no intermediate buffer (a 4x 18pt capital would be a ~5KB one) and, on a
-  // 1-bit panel, cannot introduce the half-lit edge pixels a resampling filter would, which
-  // would just be dithered back to hard black or white anyway.
+  // A vector font's letter is rasterized at the enlarged size. Other fonts only have the bitmap,
+  // which is magnified with its edges smoothed (scaledGlyph::magnifiedLevel).
   //
-  // Reports the ink size actually drawn so layout can reserve exactly that column; drawing is
+  // Reports the ink box reserved for the glyph (bitmap size x scale); drawing is
   // skipped and false returned when the font or the glyph is missing.
   bool drawCharUpscaled(int fontId, uint32_t cp, int scale, int inkLeftX, int inkTopY, bool black = true,
                         EpdFontFamily::Style style = EpdFontFamily::REGULAR, int* inkWidthOut = nullptr,
                         int* inkHeightOut = nullptr) const;
 
-  // Renders a single upright codepoint flush to the top-right corner of the
-  // cell box [cellLeftX, cellLeftX+cellSize] × [cellTopY, cellTopY+cellSize],
-  // using the glyph's own metrics. Used for vertical-text small kana.
-  void drawCharVerticalCornerTopRight(int fontId, int cellLeftX, int cellTopY, int cellSize, uint32_t cp,
-                                      bool black = true, EpdFontFamily::Style style = EpdFontFamily::REGULAR) const;
   // Renders a single codepoint rotated 90° CCW and positioned inside a vertical
   // cell. shiftType is from Kinsoku::verticalShiftType():
   // 0=no bias, 2=closing bracket, 3=opening bracket, 4=dash/choonpu.

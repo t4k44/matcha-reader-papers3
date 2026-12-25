@@ -1,6 +1,7 @@
 #pragma once
 
 #include <HalStorage.h>
+#include <StagedFile.h>
 
 #include <cstdint>
 #include <string>
@@ -44,11 +45,9 @@ class Writer {
   void abort();
 
  private:
-  HalFile file;
-  std::string target;
+  StagedFile file;
   size_t countAt = 0;
   uint16_t count = 0;
-  bool ok = false;
 };
 
 // Called with a context pointer, a book and its days.

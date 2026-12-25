@@ -9,12 +9,16 @@ namespace {
 const std::string BOOK = "/Books/book.epub";
 const std::string CACHE = "/.crosspoint/epub_1";
 
+// A .bak is all that a power cut during a save can leave of a file.
+constexpr const char* KEPT[] = {"progress.bin", "progress.bin.bak", "readerprefs.bin", "readerprefs.bin.bak",
+                                "language.bin", "language.bin.bak", "pace.bin",        "synced.bin"};
+
 std::string bookBytes(char fill, size_t size = 3000) { return std::string(size, fill); }
 
 // A cache as a reader leaves it: reading state beside what was built from the file.
 void addReadCache() {
   fake::addDir(CACHE);
-  for (const char* kept : {"progress.bin", "readerprefs.bin", "language.bin", "pace.bin", "synced.bin"}) {
+  for (const char* kept : KEPT) {
     fake::addFile(CACHE + "/" + kept, "state");
   }
   fake::addFile(CACHE + "/book.bin", "meta");
@@ -27,7 +31,7 @@ void addReadCache() {
 }
 
 void expectStateKept() {
-  for (const char* kept : {"progress.bin", "readerprefs.bin", "language.bin", "pace.bin", "synced.bin"}) {
+  for (const char* kept : KEPT) {
     EXPECT_TRUE(fake::has(CACHE + "/" + kept)) << kept;
   }
 }
@@ -148,6 +152,21 @@ TEST_F(ContentCacheTest, FailedClearIsRetriedAtTheNextOpen) {
   fake::failRemove.clear();
   content_cache::checkSource(BOOK, CACHE);
   EXPECT_FALSE(fake::has(CACHE + "/sections"));
+}
+
+// A listing that ends early (no heap for the next entry) leaves the stamp, so the clear is retried.
+TEST_F(ContentCacheTest, AListingCutShortIsClearedAgainLater) {
+  fake::addFile(BOOK, bookBytes('a'));
+  addReadCache();
+  content_cache::stamp(BOOK, CACHE);
+  fake::addFile(BOOK, bookBytes('b', 3500));
+  fake::listingCutAfter = 1;
+  content_cache::checkSource(BOOK, CACHE);
+  EXPECT_TRUE(fake::has(CACHE + "/source.bin"));  // still naming the old file
+  fake::listingCutAfter = -1;
+  content_cache::checkSource(BOOK, CACHE);
+  expectContentCleared();
+  expectStateKept();
 }
 
 TEST_F(ContentCacheTest, ClearForAnUploadLeavesTheStampToTheNextOpen) {

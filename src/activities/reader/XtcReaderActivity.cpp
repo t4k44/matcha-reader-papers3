@@ -13,6 +13,7 @@
 #include <GfxRenderer.h>
 #include <HalStorage.h>
 #include <I18n.h>
+#include <Logging.h>
 #include <Memory.h>
 
 #include <algorithm>
@@ -22,11 +23,11 @@
 #include "KOReaderCredentialStore.h"
 #include "KOReaderSyncActivity.h"
 #include "MappedInputManager.h"
-#include "ProgressFile.h"
 #include "ReaderUtils.h"
 #include "SdCardFontSystem.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
+#include "util/ProgressFile.h"
 #include "util/ScreenshotUtil.h"
 
 bool XtcReaderActivity::loadBook() {
@@ -61,9 +62,26 @@ void XtcReaderActivity::onReaderExit() {
   xtc.reset();
 }
 
+namespace {
+uint8_t flippedOrientation(const uint8_t o) {
+  switch (o) {
+    case CrossPointSettings::PORTRAIT:
+      return CrossPointSettings::INVERTED;
+    case CrossPointSettings::INVERTED:
+      return CrossPointSettings::PORTRAIT;
+    case CrossPointSettings::LANDSCAPE_CW:
+      return CrossPointSettings::LANDSCAPE_CCW;
+    case CrossPointSettings::LANDSCAPE_CCW:
+      return CrossPointSettings::LANDSCAPE_CW;
+    default:
+      return o;
+  }
+}
+}  // namespace
+
 void XtcReaderActivity::readerLoop() {
   // Auto-dismiss the bookmark toast.
-  if (expireBookmarkMessage()) requestUpdate();
+  if (bookmarks.expireMessage(ReaderUtils::BOOKMARK_MESSAGE_DURATION_MS)) requestUpdate();
 
   if (!xtc) {
     return;
@@ -87,11 +105,15 @@ void XtcReaderActivity::readerLoop() {
   if (handleMenuInput(ReaderUtils::isTouchMenuGesture(renderer, mappedInput))) return;
 
   if (handleBackNavigation()) return;
+#if FREEINK_CAP_TOUCH
+  if (handleTapZone(ReaderUtils::tappedZoneAction(renderer, mappedInput, /*rtlBook=*/false))) return;
+#endif
 
   auto [prevTriggered, nextTriggered, fromTilt] = ReaderUtils::detectPageTurn(mappedInput);
   prevTriggered = prevTriggered || touch.prev;
   nextTriggered = nextTriggered || touch.next;
   if (!prevTriggered && !nextTriggered) {
+    orientationLongPressTriggered = false;
     return;
   }
 
@@ -100,28 +122,30 @@ void XtcReaderActivity::readerLoop() {
   if (handleEndOfBookPageTurn(prevTriggered, nextTriggered)) return;
 
   const unsigned long heldMs = (touch.prev || touch.next) ? touch.heldMs : mappedInput.getHeldTime();
-  const bool skipPages =
-      !fromTilt && SETTINGS.longPressButtonBehavior == SETTINGS.CHAPTER_SKIP && heldMs >= ReaderUtils::SKIP_HOLD_MS;
-  const int skipAmount = skipPages ? 10 : 1;
-
-  const uint32_t before = currentPage;
-  if (prevTriggered) {
-    if (currentPage >= static_cast<uint32_t>(skipAmount)) {
-      currentPage -= skipAmount;
-    } else {
-      currentPage = 0;
+  const bool longPress = !fromTilt && heldMs >= ReaderUtils::SKIP_HOLD_MS;
+  if (!longPress) orientationLongPressTriggered = false;
+  const bool skipHeld =
+      !orientationLongPressTriggered && SETTINGS.longPressButtonBehavior == SETTINGS.CHAPTER_SKIP && longPress;
+  const bool orientationHeld =
+      !orientationLongPressTriggered && SETTINGS.longPressButtonBehavior == SETTINGS.ORIENTATION_CHANGE && longPress;
+  if (orientationHeld) {
+    orientationLongPressTriggered = true;
+    {
+      RenderLock lock(*this);
+      SETTINGS.orientation = flippedOrientation(SETTINGS.orientation);
+      SETTINGS.saveToFile();
+      ReaderUtils::applyOrientation(renderer, SETTINGS.orientation);
     }
-  } else if (nextTriggered) {
-    currentPage += skipAmount;
-    if (currentPage >= xtc->getPageCount()) {
-      currentPage = xtc->getPageCount();  // Allow showing "End of book"
-    }
+    requestUpdate();
+    if (touch.prev || touch.next) haptic_feedback::touchAction(true);
+    return;
   }
-  const bool changed = currentPage != before;
+
+  const bool forward = !prevTriggered;
+  const bool changed = skipHeld ? skipPages(forward ? 1 : -1) : pageTurn(forward);
   // A skip is navigation, not reading: it never counts toward session dwell.
-  notePageTurn(!skipPages && !prevTriggered, changed);
-  if (changed && (touch.prev || touch.next)) haptic_feedback::touchAction(skipPages);
-  requestUpdate();
+  notePageTurn(!skipHeld && forward, changed);
+  if (changed && (touch.prev || touch.next)) haptic_feedback::touchAction(skipHeld);
 }
 
 void XtcReaderActivity::onReturnFromEndOfBook() { currentPage = xtc->getPageCount() > 0 ? xtc->getPageCount() - 1 : 0; }
@@ -137,7 +161,6 @@ void XtcReaderActivity::render(RenderLock&&) {
     return;
   }
 
-  updateBookmarkFlag();
   renderPage();
   saveProgress();
 
@@ -145,8 +168,8 @@ void XtcReaderActivity::render(RenderLock&&) {
     pendingScreenshot = false;
     ScreenshotUtil::takeScreenshot(renderer);
   }
-  if (showBookmarkMessage) {
-    GUI.drawPopup(renderer, bookmarkRemoved ? tr(STR_BOOKMARK_REMOVED) : tr(STR_BOOKMARK_ADDED));
+  if (bookmarks.messageVisible()) {
+    GUI.drawPopup(renderer, I18N.get(bookmarks.messageText()));
   }
 }
 
@@ -177,11 +200,11 @@ void XtcReaderActivity::launchMenu() {
   // imageReaderMinimal=true builds the compact XTC menu (chapter-if-present, Go-to-page,
   // bookmarks, screenshot, clear cache). hasFootnotes is repurposed as "has chapters" there.
   startActivityForResult(
-      std::make_unique<EpubReaderMenuActivity>(renderer, mappedInput, xtc->getTitle(), curPage, totalPages,
-                                               bookProgressPercent, SETTINGS.orientation, /*hasFootnotes=*/hasChapters,
-                                               /*hasBookmarks=*/!cachedBookmarks.empty(), /*hasWordLookup=*/false,
-                                               /*verticalEnabled=*/false, /*furiganaEnabled=*/true,
-                                               /*hasPageText=*/false, /*imageReaderMinimal=*/true),
+      makeUniqueNoThrow<EpubReaderMenuActivity>(renderer, mappedInput, xtc->getTitle(), curPage, totalPages,
+                                                bookProgressPercent, SETTINGS.orientation, /*hasFootnotes=*/hasChapters,
+                                                /*hasBookmarks=*/!bookmarks.empty(), /*hasWordLookup=*/false,
+                                                /*verticalEnabled=*/false, /*furiganaEnabled=*/true,
+                                                /*hasPageText=*/false, /*imageReaderMinimal=*/true),
       [this](const ActivityResult& result) {
         if (!result.isCancelled) {
           const auto& menu = std::get<MenuResult>(result.data);

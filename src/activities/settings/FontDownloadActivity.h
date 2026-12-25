@@ -6,6 +6,7 @@
 
 #include "FontInstaller.h"
 #include "SdCardFont.h"
+#include "activities/TransferInput.h"
 #include "activities/UiListActivity.h"
 
 // JSON schema version of the fonts.json manifest. The canonical version for
@@ -60,6 +61,10 @@ class FontDownloadActivity final : public UiListActivity {
     StrRef name = 0;
     uint32_t size = 0;
     uint32_t crc32 = 0;
+#if CROSSPOINT_VECTOR_FONTS
+    // Index into ttf_catalog::FILES, or -1 for a manifest .cpfont file.
+    int16_t ttfFile = -1;
+#endif
   };
 
   struct ManifestFamily {
@@ -72,6 +77,18 @@ class FontDownloadActivity final : public UiListActivity {
     uint32_t scriptMask = 0;
     bool installed = false;
     bool hasUpdate = false;
+#if CROSSPOINT_VECTOR_FONTS
+    // Index into ttf_catalog::FAMILIES, or -1.
+    int16_t ttfIndex = -1;
+    // On the card but in neither catalog, e.g. a TTF copied to /fonts by hand.
+    bool cardOnly = false;
+    // A single .ttf/.otf directly in /fonts: not a folder, so it cannot be deleted here.
+    bool loose = false;
+    // Format shown in the row: TrueType, else .cpfont sizes minPt to maxPt (0 when unknown).
+    bool vector = false;
+    uint8_t minPt = 0;
+    uint8_t maxPt = 0;
+#endif
   };
 
   static constexpr size_t MAX_SCRIPT_GROUPS = 32;
@@ -111,14 +128,12 @@ class FontDownloadActivity final : public UiListActivity {
   size_t currentFileTotal_ = 0;
   size_t fileProgress_ = 0;
   size_t fileTotal_ = 0;
-  unsigned long lastProgressRepaintMs_ = 0;
   unsigned long completeAt_ = 0;  // millis() when COMPLETE was entered
   int downloadingFamilyIndex_ = 0;
   std::string errorMessage_;
-  bool cancelRequested_ = false;
-  // Set when the cancel came from the home gesture (consumed by the download
-  // callback's own input pump); exit to home after the abort unwinds.
-  bool goHomeRequested_ = false;
+  // The error screen reports a failed delete: it has no Retry.
+  bool deleteFailed_ = false;
+  TransferInput transfer_;
 
   // Shared cache for group and family rows. It is rebuilt only when the visible
   // list changes, never for cursor movement or tap flash repaints.
@@ -136,6 +151,9 @@ class FontDownloadActivity final : public UiListActivity {
   void activateIndex(int index) override;
   freeink::ui::ListNav& activeNav() override;
   void onBackButton() override;
+  // Long press (touch or Confirm held) on a family on the card asks to delete it.
+  void onRowLongPress(int index) override;
+  bool handleButtons() override;
   // Non-list states (loading, downloading, complete, error) consume the loop
   // pass here; the group and family lists use the base list protocol.
   bool handleCustomInput() override;
@@ -158,12 +176,40 @@ class FontDownloadActivity final : public UiListActivity {
   void downloadFamily(ManifestFamily& family);
   void downloadAll();
   void updateAll();
-  static bool computeFileCrc32(const char* path, uint32_t& outCrc);
+  bool hasMissingOrChangedFile(const ManifestFamily& family) const;
+#if CROSSPOINT_VECTOR_FONTS
+  // Download all and Update all fetch only .cpfont families: the TTF families are large.
+  static bool inBulkActions(const ManifestFamily& family) { return family.ttfIndex < 0 && !family.cardOnly; }
+  // On the card and removable from this screen.
+  bool isDeletable(const ManifestFamily& family) const;
+  // Families and files that the TTF catalog and the card add to the manifest's, and their
+  // string bytes.
+  size_t countExtraFamilies(size_t& arenaBytes, size_t& fileCount) const;
+  // Appends the TTF catalog families and the card's other families, sorted by name, after the
+  // manifest's. groupTags are the manifest's script group tags.
+  bool appendExtraFamilies(const char* const* groupTags, size_t groupCount, size_t fileCapacity);
+  bool findFamilyByName(const char* name) const;
+  // Free space on the card covers the files still to download. Reports both figures.
+  bool hasRoomFor(const ManifestFamily& family, uint64_t& needed, uint64_t& freeBytes) const;
+  // "TTF, any size" or "cpfont, 8-18 pt", for the row subtitle.
+  void formatTag(const ManifestFamily& family, std::string& out) const;
+#else
+  static bool inBulkActions(const ManifestFamily&) { return true; }
+  static bool isDeletable(const ManifestFamily& family) { return family.installed; }
+#endif
+  // After a failed download or delete: keeps every font file that is left, reads the family's
+  // state again from the card and removes its folder if no font is left.
+  void rereadFamilyFromCard(ManifestFamily& family);
+  // Sets installed, loose and hasUpdate from the font registry.
+  void readInstalledState(ManifestFamily& family) const;
   bool showDownloadAllRow() const;
   bool showUpdateAllRow() const;
   int specialRowCount() const;
   bool isDownloadAllRow(int index) const;
   bool isUpdateAllRow(int index) const;
+  // Installed or partly installed; not a Download all / Update all row.
+  bool isSelectedFamilyOnCard() const;
+  // On the card with nothing to update: a short press deletes it too.
   bool isSelectedFamilyDeletable() const;
   void promptDeleteSelectedFamily();
   void onDeleteConfirmationResult(const ActivityResult& result);

@@ -15,6 +15,19 @@ The current firmware writes this version from `BookMetadataCache`.
 Version 12 stores TOC titles without soft hyphens (U+00AD). The layout is
 unchanged from version 11.
 
+`toc_read`, a one-byte file beside `book.bin`, records reads of a table of contents that left `book.bin` without
+one. The byte is the number of failed reads, or 3 once no more reads are made. When a book is opened, a
+`book.bin` with no table of contents is built again while `toc_read` is missing or holds less than 3: older
+firmware missed a nav document written in capitals (`<NAV EPUB:TYPE="toc">`). Only `book.bin` is built again;
+the CSS cache and cached pages stay.
+
+A build that finishes with an empty table of contents writes 3 when the read completed: the book has no nav or
+NCX, or one of them was parsed. When the nav and NCX both failed to parse (heap, card or parse error), the count
+goes up by one. A reread that fails before it writes `book.bin` also adds one; one that fails while writing it
+removes `book.bin`, and the book is built as a new one. A cancelled build changes nothing. Building a new
+`book.bin` (a new book, or a `book.bin` that could not be used) removes `toc_read` first. So a book that really
+has no table of contents is read once, and a failing one at most 3 times.
+
 Version 11 appends one byte to the metadata block: `pageProgressionRtl`, 1 when
 the OPF spine declares `page-progression-direction="rtl"`. The reader opens a
 Chinese book vertically when it is set; Japanese books are vertical regardless.
@@ -97,27 +110,6 @@ if (parsedSize != fileSize) {
 }
 ```
 
-## `css_vstyles.cache`
-
-Lives beside `css_rules.cache` in the book's cache directory. It holds the vertical engine's styled-block
-table (`CssParser::collectVerticalStyles()`), so a vertical chapter build after reopening a book does not
-scan the whole rules cache again. It is deleted whenever `css_rules.cache` is written or removed.
-
-### Version 1
-
-- `u8` version (1)
-- `u32` size of `css_rules.cache` when this file was written. A different size means other rules, and the
-  file is ignored.
-- Up to 4 entries (`VSTYLES_MAX_ENTRIES`) until the end of the file, one per stylesheet filter:
-  - `u16` maxOut, `u8` 1 when every stylesheet applies, `u64` linked-stylesheet mask
-  - `u64` book-font slot stamp (`bookfonts::slotStamp()`)
-  - `u16` count, then count × 32-byte `CssParser::VerticalBlockRule`, stored as in memory (native
-    little-endian). Bump the
-    version if that struct changes.
-
-Only a complete scan is written. A read error or a heap-short stylesheet filter writes nothing, and a
-failed write removes the file.
-
 ## `pageglyphs.bin`
 
 PSRAM boards only. Lives in the book's cache directory and holds the TTF glyph bitmaps of the page the
@@ -138,7 +130,143 @@ All values little-endian.
 A section whose font is not loaded, or whose content key, size or bit depth differs, is skipped. Bump the
 version when glyph rasterization or packing in `TtfEpdFont` changes.
 
+## `chapter_css/<spine>.bin`
+
+The CSS rules that one chapter can use, so that a new layout after a change of text size does not read the whole
+stylesheets and the chapter's HTML again. The format and version are those of `css_rules.cache`, with no stylesheet
+table. The rules of the book's stylesheets come first, then those of the chapter's own `<style>` blocks. Rules for both
+text directions are in the file. It does not depend on any setting.
+
+The file is written at the first layout of the chapter, through a temp file that is renamed. A damaged file or one of
+another version is written again. The folder is deleted before a new `css_rules.cache` is put in place. Nothing is saved
+when the memory runs out or a card read fails.
+
 ## `section.bin`
+
+### Version 140 (fork numbering)
+
+Bit 3 of the TextBlock flags byte marks a line without a reading guideline: the text of an `h1` to `h6` and of table
+cells. Upstream marks headings only, with bit 2, which is the display text here.
+
+### Version 139 (fork numbering)
+
+No change to the records. A picture counts as a gaiji (a picture of a rare character inside the text) when its class
+contains `gaiji`, in upper or lower case, with no letter (A-Z) directly before or after it: `gaiji`, `gaiji-line`,
+`gaiji01`, `img_gaiji`. Before, any class with `gaiji` in lower case counted, also `gaijin`. Vertical text uses the same
+rule (version 182). Cached pages are rebuilt.
+
+`sections/<name>.bin.deg` and `vsections/<spine>.bin.deg` mark a chapter that was saved on low memory without all of its
+CSS. In vertical text some characters can also be missing. The file holds one u32: the largest free memory block, in
+bytes, measured before the chapter was laid out. For a horizontal chapter laid out in the background it is at most
+24 KB. When the reader opens the chapter with at least 16 KB more, it lays the chapter out again. A complete layout
+deletes the file. Horizontal chapters have this file since this version.
+
+While such a chapter is laid out again, its old file is renamed to `sections/<name>.bin.old` or
+`vsections/<spine>.bin.old`. It is deleted once the whole new chapter is saved. It gets its name back when the layout
+fails or stops before the end, or, after a power loss, when the reader next opens the chapter. After a failed layout,
+the `.deg` file holds the largest free block measured before that layout.
+
+### Version 138 (fork numbering)
+
+No change to the records. A printed page number (`role="doc-pagebreak"`, `epub:type="pagebreak"`) is left out everywhere,
+also in a table cell or when it is a picture, and is not counted in text offsets. An element with the `hidden` attribute
+that has other elements inside it no longer splits the word before it. A place saved
+before, after such a page number in a table, now points too far on by the length of the number. Cached pages are
+rebuilt.
+
+### Version 137 (fork numbering)
+
+Binary layout unchanged. A chapter gets the CSS rules of all the classes it uses. With more than 64 different class
+names, or a name longer than 48 characters, rules were missing and the chapter was saved without them. When all of them
+leave too little memory for the layout, only the first 64 names count, as before. Cached pages are rebuilt.
+
+### Version 136 (fork numbering)
+
+The drop cap trailer of every text block ends with a `u8`: 1 when the letter starts the first word of the text ("T" of
+"THE"), 0 when it is a word of its own ("A man") or the line has no drop cap. Dictionary lookup and clippings use it to
+put the letter back. The source range of a first word that was cut after its letter now ends at the end of the word;
+it was one character short.
+
+Text with letter spacing, from the book or from Character Spacing, is laid out again: every character, the spaces
+included, is wider by the spacing once. Before, the spacing counted almost twice in the width of a word, except with
+an SD card font, Character Spacing also counted a second time between joined characters (all of Japanese and
+Chinese), and the built-in 16 and 18 pt sizes left out the spacing after a word's last letter. The tap area of a link follows its word: it sat too low on a
+line with hidden furigana and too high on a line with an enlarged word. The frame of an inline-block element is wide
+enough for an enlarged last word. Cached pages are rebuilt.
+
+### Version 135 (fork numbering)
+
+Binary layout unchanged. A character that the reader font lacks is laid out with its width in the font that draws it.
+In a Japanese `.cpfont` without Latin letters (UD Digi Kyokasho) every Latin and Hebrew word had an estimated width,
+which left large gaps; a font with a replacement glyph gave each such character the width of that glyph. For a reader
+font without Latin letters, the `u32` for the publisher fonts is combined with the id of the companion font that
+supplies them, here and in the vertical section cache: a different companion rebuilds the pages. Cached pages are
+rebuilt.
+
+### Version 134 (fork numbering)
+
+Binary layout unchanged. In a font drawn at a fixed scale (built-in Noto Serif at 16 and 18 pt, an SD card font that
+lacks some kanji), `font-variant: small-caps` words are laid out with the width of their small capitals. They had the
+width of the lowercase letters. Cached pages are rebuilt.
+
+### Version 133 (fork numbering)
+
+Binary layout unchanged. Under `white-space: pre` or `pre-wrap` a line end in a table is a space, as under
+`pre-line`: it started a new line, which split the cell's text out of its row. A `lower-greek` list shows Greek
+letters (β.) when the face of the block's font has every letter of the marker, and numbers when it does not: the
+page is laid out with what its font, which keys the cache, can draw. CSS cache version 32 keeps the type. Cached
+pages are rebuilt.
+
+### Version 132 (fork numbering)
+
+Binary layout unchanged. A chapter whose class attributes are in single quotes (`class='note'`) gets the CSS rules
+of those classes; they were filtered out. A list with `list-style-type` `lower-alpha`, `upper-alpha`,
+`lower-latin`, `upper-latin`, `lower-roman` or `upper-roman` shows its own markers (b., IV.), not numbers.
+`lower-greek` counts in numbers, as the built-in fonts have no Greek letters. A `pre-line` line end in a table
+cell is a space. Under `white-space: pre-line` a line end in the source starts a new line, and runs of spaces
+collapse. CSS cache version 31 keeps these types, and `pre-line` in bit 4 of the text flags byte. Cached pages
+are rebuilt.
+
+### Version 131 (fork numbering)
+
+Binary layout unchanged. Attribute names in capitals (`CLASS=`, `STYLE=`, `ID=`, `HREF=`, `SRC=`, `START=`,
+`VALUE=`) are read like lower case. Text hidden by such a class or style is no longer counted in text offsets,
+as in vertical books. A list with a Japanese or Chinese `list-style-type` (`cjk-decimal`, `cjk-ideographic`,
+`japanese-informal`, `japanese-formal`, `hiragana`, `katakana`, `hiragana-iroha`, `katakana-iroha`) shows
+its own numbers with 、 after them, such as 十一、 or い、. Cached pages are rebuilt.
+
+### Version 130 (fork numbering)
+
+Binary layout unchanged. A numbered list starts at the number in its `start` attribute, and an item with a
+`value` attribute has that number; the items after it count on from it. Cached pages are rebuilt.
+
+### Version 129 (fork numbering)
+
+Binary layout unchanged. These chapters are laid out differently, so cached pages are rebuilt:
+
+- The Character Spacing setting is added once to a paragraph. Before, it grew down a long paragraph.
+- Parts joined without any space (bold and italic letters inside a word, or a web address with Focus
+  Reading on) that are wider than a line fill their lines. Before, each part had a line of its own.
+- In a `<ruby>` with a hidden and a visible `<rt>`, the visible reading sits over its own characters only.
+
+### Version 128 (fork numbering)
+
+Binary layout unchanged. These chapters are laid out differently, so cached pages are rebuilt:
+
+- Furigana hidden by CSS no longer hides text after it, and a hidden list no longer changes the
+  numbers of the list around it.
+- Tag names in capital letters (`<P>`, `<H1>`) are the same tags as in lower case.
+- A block inside a body with the other text direction keeps its own direction (`dir` or CSS
+  `direction`), e.g. `dir="ltr"` inside a right-to-left body.
+- Character spacing between the parts of a word counts in the line width, so right-aligned and
+  justified lines end at the right edge.
+- Words joined by no-break spaces that are wider than a line break at the last no-break space that
+  fits.
+
+### Version 127 (fork numbering)
+
+Binary layout unchanged. Arabic ae (U+06D5) now joins the letter before it, so words change and cached
+pages are rebuilt.
 
 ### Version 126 (fork numbering)
 
@@ -504,7 +632,9 @@ import std.mem;
 import std.string;
 import std.core;
 
-#define EXPECTED_VERSION 111
+// PARTIAL_VERSION comes first: ImHex expands macros in the order they are defined.
+#define PARTIAL_VERSION (0xFE - (EXPECTED_VERSION - 28))
+#define EXPECTED_VERSION 140
 #define MAX_STRING_LENGTH 65535
 #define FOOTNOTE_NUMBER_LEN 32
 #define FOOTNOTE_HREF_LEN 256
@@ -524,7 +654,8 @@ fn format_string(String s) {
 enum PageElementTag : u8 {
     TAG_PageLine = 1,
     TAG_PageImage = 2,
-    TAG_PageHorizontalRule = 3
+    TAG_PageHorizontalRule = 3,
+    TAG_PageBox = 4
 };
 
 enum WordStyle : u8 {
@@ -535,7 +666,8 @@ enum WordStyle : u8 {
     UNDERLINE = 4,
     STRIKETHROUGH = 8,
     SUP = 16,
-    SUB = 32
+    SUB = 32,
+    RUBY_CONTINUE = 64
 };
 
 enum TextAlign : u8 {
@@ -544,6 +676,12 @@ enum TextAlign : u8 {
     CENTER_ALIGN = 2,
     RIGHT_ALIGN = 3,
     NONE = 4
+};
+
+enum InkMode : u8 {
+    Normal = 0,
+    Inverted = 1,
+    Shaded = 2
 };
 
 struct BlockStyle {
@@ -561,7 +699,20 @@ struct BlockStyle {
     bool textIndentDefined;
     bool isRtl;
     bool directionDefined;
-    s8 characterSpacing;
+    s32 fontId [[comment("0 = the reader's font")]];
+    s8 letterSpacing [[comment("Character Spacing included")]];
+    InkMode inkMode;
+    bool inkModeDefined;
+};
+
+struct DropCap {
+    u32 codepoint [[comment("0 = no drop cap on this line")]];
+    u32 prefixCodepoint;
+    s16 inkLeft;
+    s16 inkTop;
+    u8 scale;
+    u8 style;
+    u8 opensWord [[comment("1: the letter and the first word are one word")]];
 };
 
 struct SourceRange {
@@ -571,7 +722,7 @@ struct SourceRange {
 
 struct TextBlock {
     u16 wordCount;
-    u8 flags [[comment("bit 0: focus arrays present, bit 1: per-word font array present, bit 2: display text present")]];
+    u8 flags [[comment("bit 0: focus arrays present, bit 1: per-word font array present, bit 2: display text present, bit 3: no reading guideline")]];
     u16 textBytes [[comment("Total size of text[], including one NUL per word")]];
     u16 paragraphStartWord [[comment("Visual index of the paragraph's first word, 0xFFFF for a continuation line")]];
     if ((flags & 4) != 0) {
@@ -601,7 +752,9 @@ struct TextBlock {
         }
     }
 
+    String ruby[wordCount];
     BlockStyle blockStyle;
+    DropCap dropCap;
 };
 
 struct ImageBlock {
@@ -609,6 +762,8 @@ struct ImageBlock {
     String srcPath;
     s16 width;
     s16 height;
+    bool rotated;
+    s16 reserveMargin;
 };
 
 struct PageLine {
@@ -630,6 +785,15 @@ struct PageHorizontalRule {
     u8 thickness;
 };
 
+struct PageBox {
+    s16 xPos;
+    s16 yPos;
+    s16 width;
+    s16 height;
+    u8 sides[4];
+    u8 fill;
+};
+
 struct PageElement {
     PageElementTag pageElementType;
     if (pageElementType == TAG_PageLine) {
@@ -638,6 +802,8 @@ struct PageElement {
         PageImage pageImage [[inline]];
     } else if (pageElementType == TAG_PageHorizontalRule) {
         PageHorizontalRule horizontalRule [[inline]];
+    } else if (pageElementType == TAG_PageBox) {
+        PageBox pageBox [[inline]];
     } else {
         std::error(std::format("Unknown page element type: {}", pageElementType));
     }
@@ -648,12 +814,28 @@ struct FootnoteEntry {
     char href[FOOTNOTE_HREF_LEN];
 };
 
+struct PageLink {
+    char href[FOOTNOTE_HREF_LEN];
+    s16 x;
+    s16 y;
+    s16 width;
+    s16 height;
+};
+
 struct Page {
     u16 elementCount;
     PageElement elements[elementCount] [[inline]];
 
     u16 footnoteCount;
     FootnoteEntry footnotes[footnoteCount];
+
+    u16 linkCount;
+    PageLink links[linkCount];
+};
+
+struct SectionFootnote {
+    u16 page;
+    FootnoteEntry footnote;
 };
 
 struct AnchorEntry {
@@ -672,8 +854,8 @@ struct ParagraphLut {
 };
 
 struct SectionBin {
-    u8 version;
-    if (version != EXPECTED_VERSION) {
+    u8 version [[comment("PARTIAL_VERSION: the build stopped early. 0: the build was cut off")]];
+    if (version != EXPECTED_VERSION && version != PARTIAL_VERSION) {
         std::error(std::format("Unsupported version: {} (expected {})", version, EXPECTED_VERSION));
     }
 
@@ -688,9 +870,12 @@ struct SectionBin {
     bool embeddedStyle;
     u8 imageRendering;
     bool focusReadingEnabled;
+    bool honorBookInsets;
+    u8 furigana [[comment("0 = off, else its size: 51, 64, 77 or 89 for 40, 50, 60 or 70 %; bit 7: generated furigana hidden")]];
     s8 characterSpacing;
     u8 wordSpacingPercent;
-    u8 hyphenationPatterns;
+    bool hyphenationPatterns;
+    u32 extraFontsKey [[comment("Publisher fonts, and the companion of a font without Latin letters")]];
 
     u16 pageCount;
     u32 pageLutOffset;
@@ -701,43 +886,206 @@ struct SectionBin {
 
     Page pages[pageCount];
 
-    u32 currentOffset = $;
-    if (currentOffset != pageLutOffset) {
-        std::warning(std::format("Page LUT offset mismatch: expected 0x{:X}, got 0x{:X}", pageLutOffset, currentOffset));
+    u32 pageLut[pageCount] @ pageLutOffset [[comment("Page data offsets")]];
+    AnchorMap anchorMap @ anchorMapOffset;
+    ParagraphLut paragraphLut @ paragraphLutOffset;
+    u16 listItemIndex[pageCount] @ listItemLutOffset;
+
+    u32 visibleChars @ visibleTextLutOffset - 8 [[comment("Chapter text length, 0 in a partial file")]];
+    u32 readableChars @ visibleTextLutOffset - 4;
+    u32 visibleTextOffset[pageCount] @ visibleTextLutOffset;
+    if (version == PARTIAL_VERSION) {
+        u32 bytesConsumed @ visibleTextLutOffset + pageCount * 4;
+        u32 totalBytes @ visibleTextLutOffset + pageCount * 4 + 4;
     }
 
-    u32 pageLut[pageCount] [[comment("Page data offsets")]];
-
-    if (anchorMapOffset != 0) {
-        AnchorMap anchorMap @ anchorMapOffset;
-    }
-
-    if (paragraphLutOffset != 0) {
-        ParagraphLut paragraphLut @ paragraphLutOffset;
-    }
-
-    if (listItemLutOffset != 0 && paragraphLutOffset != 0) {
-        u16 listItemIndex[paragraphLut.count] @ listItemLutOffset;
-    }
-
-    if (visibleTextLutOffset != 0) {
-	u32 visibleTextOffset[pageCount] @ visibleTextLutOffset;
-    }
+    u32 footnoteTableOffset @ std::mem::size() - 4;
+    u16 footnoteCount @ footnoteTableOffset;
+    SectionFootnote footnotes[footnoteCount] @ footnoteTableOffset + 2;
 };
 
 SectionBin section @ 0x00;
-
-u32 fileSize = std::mem::size();
-u32 parsedSize = $;
-if (parsedSize != fileSize) {
-    std::warning(std::format("Unparsed data detected: {} bytes remaining at offset 0x{:X}", fileSize - parsedSize, parsedSize));
-}
 ```
+
+## `html/<spine>.html` (unpacked chapter HTML)
+
+The chapter's HTML as stored in the book, unpacked the first time the chapter is laid out. For a TXT or
+Markdown book it is the HTML made by `TxtToHtml`, which starts with a version tag: another tag or file size
+deletes it. No reader setting changes the file. `sections/` and `vsections/` builds both read it, so a new
+font size, margin or text direction does not unpack the chapter again. It is removed with the book's cache.
+
+The file is written as `html/.tmp_<spine>.html` and renamed when it is complete. A leftover `.tmp_` file is
+overwritten when that chapter is unpacked again. A file that is empty or does not parse is deleted and
+unpacked again by the next build.
+
+If an SD error stops the rename halfway, the `.tmp_` file can stay, pointing to the same clusters as the final
+file. The build leaves it alone, because deleting it would free the data of both. Clearing the cache later
+deletes both names and can free the same clusters twice, so check the card on a computer after such an error
+(`Could not move ... into the cache` in the serial log).
+
+Space: the uncompressed size of each chapter that was laid out. The sum for a book is listed by
+`unzip -l book.epub` for its XHTML files.
 
 ## `vsections/<spine>.bin` (vertical section cache)
 
 One file per spine item laid out as vertical text. Unlike `section.bin` it is documented here by
 its trailer only; the page records are written and read by `VerticalSection.cpp`.
+
+### Version 182
+
+No change to the records. A picture counts as a gaiji by the same rule as in horizontal text (`section.bin` version
+139). Before, only the class name `gaiji` itself counted, and a picture with the class `gaiji-line` got a page of its
+own in the middle of a sentence. Cached chapters are laid out again.
+
+### Version 181
+
+No change to the records. Vertical text now reads the book's CSS in the same way as horizontal text. Rules for nested
+elements apply (`.note p`, `div > p`). Before, one table of at most 256 rules served the book. Now each chapter loads
+the rules that it can use, up to 1500 with 256 different styles (see `chapter_css`). Several rules for one element are
+combined before the block values are read from them, so a hanging indent can take its padding from another rule. Font
+sizes are no longer rounded to 1/32. Cached chapters are laid out again.
+
+The file `css_vstyles.cache` beside `css_rules.cache` is not used any more. A book opened with older firmware can still
+have it. It is deleted when the book's cache is cleared.
+
+### Version 180
+
+No change to the records. Text that `display: none` hides is not counted in text offsets, as in horizontal text. Before,
+it was counted in vertical text only. A bookmark, highlight or reading position saved before in a vertical chapter now
+points too far on, by the length of the hidden text before it. As in horizontal text, the offsets of such a chapter now depend on
+**Embedded Style**, and a position synced with KOReader is off by the length of the hidden text, since the sync does not
+read the CSS. Cached chapters are laid out again.
+
+The anchor table also has the ids of printed page numbers and of elements with the `hidden` attribute, except on a
+`<span>` that the table of contents does not link to. Links to them lead to the place where the element stands.
+
+### Version 179
+
+A glyph record's `byteOffset` field (u32) holds the byte offset in bits 0 to 15 and the low 16 bits of the glyph's text
+offset in bits 16 to 31 (20 and 12 bits before). A glyph now starts less than 65280 codepoints after the one before it.
+
+`display: none` hides an element, also from `style=""`. It was shown before. Its text is not on the page but still counts
+in text offsets (until version 180). Of the CSS rules for an element the most specific one wins (`p.x` over `.x` over `p`), then
+one written for vertical text (`.vrtl`), then the later one, for every property. Only `font-weight` followed that before; the others took the later rule. `text-align: left`,
+`start` or `justify` clears a centring rule, `border: none` a frame and `margin: 0` a margin. A `font-size` on `<body>` or `<html>` is ignored, as in horizontal
+text: the reader's font size is the size of the body text. Cached chapters are laid out again.
+
+### Version 178
+
+No change to the records. On a page before an image page, a column that a mark or a bracket made shorter is spread to
+the foot, as on other pages. Before, such a column could also loosen a short line in the same column of the page after the image. A character
+that goes back to the page before keeps its bold and its emphasis dots, and a small kana its place at the right of
+the column. The gap after a Latin word or an ellipsis is measured in the font of the text after it, also when the
+same character came earlier in another publisher font. Text offsets are the same as before. Cached chapters are laid out again.
+
+### Version 176
+
+No change to the records. A Latin phrase that is split over two columns or pages gives each part the text offset of
+its own first letter. Every part had the offset of the phrase, so a highlight of the second part moved to the first
+words of the phrase when the font size changed. A page that starts with such a part starts at that offset. A space
+before a sideways word is not counted as its first letter. A character in a larger CSS size that does not fit the
+rest of its column starts the next one, and an opening bracket before it moves with it: it stuck out below the
+column. The marker of a list in a table cell starts below the text of the cell before it when that text has another
+size: it was drawn over larger text. A mark after a sideways word at the foot of a column hangs below the word or
+takes it along to the next column: it was drawn over the word. A Latin phrase of more than 65 characters is cut at a
+space. A word longer than its column is placed alone, and the rest of its phrase goes on in the next column. Two
+marks of different sizes close up by the white half of the mark that has it. A `<br>` at the end of a page is kept
+before a mark that may not start a column. On a page of one column, the space that marks give up no longer moves the
+first characters of the next page over each other. Cached chapters are laid out again.
+
+### Version 175
+
+No change to the records. A sideways word or number takes the length it is drawn with when its size differs from the
+text above it in the column: larger text was drawn over by the characters after it, smaller text ended its column
+early. The gap before and after it is measured with each neighbour's own size. Text offsets are the same as before.
+Cached chapters are laid out again.
+
+### Version 174
+
+No change to the records. `font-weight: normal` clears bold set by CSS: from a later or more specific rule, a
+`style` attribute or an inner element, as in horizontal text. `<b>` and `<strong>` stay bold. A `lower-greek` list
+shows Greek letters when the reader font's own face has them, else numbers. Text offsets are the same as before.
+Cached chapters are laid out again.
+
+### Version 173
+
+No change to the records. A space after an inline element is kept: `<b>word</b> next` showed "wordnext". A class
+attribute is split into class names at any white space, not only at spaces. Text is bold where a class or a
+`style` attribute sets `font-weight: bold`. A list marker in letters or roman numerals (`lower-alpha`,
+`upper-roman` and the others) takes one cell, as a number does. An SVG `<image>` with a plain `href` is shown, and
+`src` is used before `xlink:href`. A Japanese or Chinese marker
+longer than the column (such as 九千九百九十九 in a large font) goes on at the head of the next column, and the
+item's text after it; it ran past the foot of the page. A bordered block that ends in a Latin word or a number
+keeps its frame round it: with `margin-top` the word could go to the next page without one. Under
+`white-space: pre-line` a line end in the source starts a new column, and runs of spaces collapse. Text offsets
+are the same as before. Cached chapters are laid out again.
+
+### Version 172
+
+No change to the records. A bordered block whose text ends in the last column of a page has its closing line on
+that page. `ID=` and `HREF=` in capitals are read like `id=` and `href=`. A line end in the source starts a new
+column only inside `<pre>` or `white-space: pre`, `pre-wrap` or `break-spaces`. Elsewhere it is a space after a
+Latin letter and nothing after other text, as in a table cell. A Japanese or Chinese list marker
+(`list-style-type: cjk-decimal`, `japanese-informal`, `hiragana` and others) is one `ListMarker` glyph for each
+character, one row each down the column, with an empty row before the text. Text offsets are the same as before.
+Cached chapters are laid out again.
+
+### Version 171
+
+No change to the records. In a table cell, a space after a link is kept. Text offsets are the same as before.
+Cached chapters are laid out again.
+
+### Version 170
+
+A glyph record's `byteOffset` field (u32) now holds two values: the byte offset in the run's text in bits 0 to
+19, and the low 12 bits of the glyph's text offset in bits 20 to 31. A reader gets the whole offset back from the
+place where the glyph before it ends (or the page's `visibleTextOffset`): the glyph starts at most 256 codepoints
+before it and less than 3840 after it.
+
+Text offsets are now counted as horizontal books count them. A `<br>` is not counted. An entity counts as the
+characters it stands for, also inside `<rt>`. A gaiji's replacement text is not counted. An offset saved
+before this version can be off in either direction: higher by one for each `<br>` or gaiji replacement
+character before it in the same run, or lower by the characters of each entity before it in the chapter.
+Entities inside hidden elements are no longer laid out, and every entity the horizontal layout knows is shown. Cached chapters are laid out again. See
+[Saved text offsets in vertical books](#saved-text-offsets-in-vertical-books) for how older saved places are
+corrected.
+
+### Version 169
+
+No change to the records. A table row starts a new column. Its cells follow each other down the column with a gap
+of two characters, and a row too long for one column goes on in the next column, one character lower. Header cells
+(`<th>`) are bold. `colspan` and `rowspan` change nothing. A numbered list follows its `start` attribute and an item
+its `value` attribute. Text offsets are the same as before. Cached chapters are laid out again.
+
+### Version 168
+
+No change to the records. A CSS `text-indent` moves only the first line of a paragraph, not the lines after a
+`<br>`. It also works in the first paragraph of a chapter or after an image page, and in a block with a margin
+or a border. An empty line is a blank column: the second of two `<br/>` in a row, a `<br/>` alone between two
+paragraphs, or a paragraph of `&nbsp;`. At the top of a page it is left out (a `&#160;` or U+3000 is a
+character and stays). Text offsets are the same as before. Cached chapters are laid out again.
+
+### Version 167
+
+No change to the records. A glyph's render kind can be 5: the number or bullet of a list item. Its codepoint is
+0 and its text (`1`, `•`) is in the page's text pool. It is not part of the book's text, so nothing that counts
+characters counts it. The columns of a list item start lower than the text around the list. Text directly before
+a nested block, and `<pre>`, start their own columns. Cached chapters are laid out again.
+
+### Version 166
+
+Links inside the book are stored. Each page record gains a link list right after its text offset: a
+`u8` count (at most 32), then per link a `u8` id, a `u8` that is 1 when the link started on an earlier
+page, the label (`u8` length and text, at most 31 bytes) and the target (`u32` length and text, at most 255
+bytes). Each glyph record gains a `u8` after its publisher font: the id of the link the character is in,
+0 for none.
+
+The trailer gains a link table between the page index and the anchor table: a `u16` count (at most 128), then
+one `u16` page number (from 0) per link in the chapter's list. A link is listed once, with the page it
+starts on; links without a label are not listed. The anchor table starts right after it.
+
+Text of more than 170 characters without a change of formatting keeps its CSS text size, publisher font
+and indent. Cached chapters are laid out again.
 
 ### Version 165
 
@@ -747,6 +1095,9 @@ The size sets the length of a ruby group down the column, the
 column gap (at least the ruby width) and the ruby room beside the first column, which above half
 size may cost a column. The header length
 is unchanged. Cached chapters are laid out again.
+
+The top bit of the line spacing byte is set when the chapter was laid out with Embedded Style off. The
+version stays 165: chapters cached with it on never had the bit and stay valid.
 
 ### Version 164
 
@@ -1123,13 +1474,42 @@ data against `dataKey` before use. Boards without PSRAM copy the data into the `
 partition through `FlashBlobCache` (a pack larger than one 128 KB slot takes two adjacent slots)
 and read it memory-mapped; other boards read it into PSRAM.
 
+## Saved text offsets in vertical books
+
+Vertical section version 170 changed how text offsets are counted in vertical books, and version 176 the offsets in a
+split Latin phrase. Saved places mark offsets counted this way, so older ones are corrected once:
+
+- Clippings file version 5: `offsetsChecked` (see the clipping store below). When a vertical chapter is laid out
+  with all its text, each unchecked clipping of it is looked for by its text within 2048 codepoints of its
+  offset. Spaces are not compared. It moves to the nearest place when only one place is nearest. When its start is
+  right, or its text is as long as a clipping's text can be, it keeps its end unless the text ends later. It is then
+  checked either way. A clipping whose start or end changed is uploaded again.
+- Bookmarks JSON: `"oc": true` beside `"vo"` marks a checked offset. Bookmarks from older files and bookmarks
+  received by sync have no `"oc"`, so they are unchecked. An unchecked one is looked for by its `summary` in
+  the same way. One without a summary keeps its offset.
+- `progress.bin`: the fork layout gains byte 13 = 1 (14 bytes). In a book read vertically, a 13-byte file's
+  offset is ignored and the saved page number opens the book.
+- `jump.bin` and `recent.bin` version 2. In a book read vertically, version 1 offsets are ignored in the same
+  way.
+
+`progress.bin`, `jump.bin` and `recent.bin` did not change with version 176: a place saved on a page that started in the
+middle of a phrase opens the page the phrase starts on.
+
+Records saved by older firmware in horizontal layout are found at their own offset and stay as they are. A
+record without text in a book that is now read vertically is treated as made in vertical layout.
+
 ## Clipping store (`/.crosspoint/clippings/epub_<path-hash>.bin`)
 
 Version 4 retains the version 3 header and page-local range fields. After each
 record's layout signature it stores `startOffset` and `endOffset` (uint32 chapter
 codepoint range, end exclusive; UINT32_MAX means unavailable), `syncRevision`
 (uint64), `pendingUpload` (one byte), and a 65-byte NUL-terminated sync ID. The
-chapter title, text length, and text follow. Versions 1–3 remain readable.
+chapter title, text length, and text follow.
+
+Version 5 adds one byte, `offsetsChecked`, after the sync ID. 1 means the offsets are counted as this firmware
+counts them. Records read from version 4 or older, and clippings received by sync, start unchecked (see
+[Saved text offsets in vertical books](#saved-text-offsets-in-vertical-books)). Versions 1 to 4 remain
+readable.
 
 Stable IDs are saved before upload. A sibling `.deleted` file stores fixed
 65-byte IDs awaiting server acknowledgement. Deletions are queued before the
@@ -1157,7 +1537,8 @@ loss, before the first SNTP sync. Each record:
 At boot and before a stats upload the sessions are written to the stats journal and the book's day
 list: shifted by the correction the sync measured (NVS `cptime/estd` for period `cptime/estp`), as
 they are when their period can no longer be measured, or after 14 days. The file is removed when
-nothing is left.
+nothing is left. The sessions that stay are written to `stats_pending.tmp`, which then replaces the file.
+When a power loss leaves the temporary file but no `stats_pending.bin`, the temporary file is taken over.
 
 ## chars.bin
 
@@ -1172,3 +1553,48 @@ Per book, in the book's cache folder. Each spine file's readable character count
 
 The file is ignored, and the book counted again, when the version, the spine count or the book size differs. Counts come from the chapter's layout when it exists, otherwise from an idle pass over the raw XHTML, which does not apply CSS.
 
+
+## Progress from other devices (`remote_progress.idx`, `remote_progress.chg`, `synced.bin`)
+
+Written during an Insights sync by `src/util/RemoteProgress.cpp` and `src/util/SyncedPosition.cpp`.
+All numbers are little-endian.
+
+`remote_progress.idx`, in the system folder: each book's newest progress on any device, for the
+Library and Home badges.
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | u8 | Version (1) |
+| 1 | u32 | Sync account key |
+| 5 | u64 | Feed cursor: changes up to here are applied |
+| 13 | u16 | Book count |
+| 15 | u32 × count | Document keys (first 32 bits of the document hash), sorted |
+| | u8 × count | Percent per key, in the same order |
+
+`remote_progress.chg`, in the system folder: the books the feed named as changed, kept until a walk of
+the card has seen them all, so a walk cut short does not leave a book with an old position. Removed
+after a full walk, and after 3 walks in a row that were cut short.
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | u8 | Version (1) |
+| 1 | u32 | Sync account key; a file of another account is not used |
+| 5 | u8 | 1 when more books changed than fit: every book counts as changed (the key count is then 0) |
+| 6 | u8 | Walks in a row cut short since the last walk that saw the whole card |
+| 7 | u16 | Key count (at most 256) |
+| 9 | u32 × count | Document keys |
+
+A damaged file, or one that cannot be read, counts every book as changed. When the file is missing,
+`remote_progress.chg.bak` from an interrupted save is put back and read.
+
+`synced.bin`, per book in the book's cache folder: the exact position fetched from the server.
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | u8 | Version (2) |
+| 1 | f32 | Percentage, 0 to 1 |
+| 5 | u8 | 1 when matched through a twin file: only the share of the book carries over |
+| 6 | u8 | Flags: bit 0 offered once (applied, declined or overtaken), bit 1 stale (the server's record changed; fetched again, not offered) |
+| 7 | u32 | Sync account key |
+| 11 | u16 | Position length |
+| 13 | bytes | Position: an XPath, or a page number |

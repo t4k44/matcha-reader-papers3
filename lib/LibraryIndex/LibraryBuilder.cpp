@@ -3,7 +3,9 @@
 #include <Arduino.h>
 #include <BufferedFile.h>
 #include <DeviceTextFiles.h>
+#include <DirListing.h>
 #include <Epub.h>
+#include <Fnv1a.h>
 #include <FsHelpers.h>
 #include <HalStorage.h>
 #include <HiddenItems.h>
@@ -190,11 +192,7 @@ void clearLibraryIndexDirty() {
 }
 
 bool isHiddenOrSidecar(const std::string_view name) {
-  if (!name.empty() && name.front() == '.') return true;
-  for (const auto* item : FsHelpers::HIDDEN_ITEMS) {
-    if (name == item) return true;
-  }
-  return false;
+  return (!name.empty() && name.front() == '.') || FsHelpers::isHiddenItem(name);
 }
 
 std::string_view normalizeLibraryRootAliases(std::string_view path) {
@@ -209,24 +207,23 @@ std::string_view normalizeLibraryRootAliases(std::string_view path) {
   return path;
 }
 
-// ASCII case-insensitive match against an already lower-case name (FAT names
-// are case-insensitive).
-bool equalsLowerAscii(const std::string_view name, const std::string_view lower) {
-  return std::equal(name.begin(), name.end(), lower.begin(), lower.end(), [](const char a, const char b) {
-    return (a >= 'A' && a <= 'Z' ? static_cast<char>(a + ('a' - 'A')) : a) == b;
-  });
-}
-
-bool isLibrarySkipped(const std::string_view path, bool isNormalizedPath = false) {
-  // Library-only exclusions: these directories must remain accessible in file managers. "dict" is
-  // the dictionary folder of older releases.
-  constexpr std::string_view ROOTS[] = {"fonts", "dictionaries", "dict", "plugins", "sleep", "sleep-overlay"};
+bool isLibrarySkipped(const std::string_view path, const bool isDirectory, const bool isNormalizedPath = false) {
+  // Library-only exclusions: these paths must remain accessible in file managers. "dict" is the
+  // dictionary folder of older releases.
+  constexpr std::string_view skippedDirectories[] = {"fonts",   "dictionaries", "dict",
+                                                     "plugins", "sleep",        "sleep-overlay"};
   const std::string_view relativePath = isNormalizedPath ? path : normalizeLibraryRootAliases(path);
-  const std::string_view name = relativePath.substr(0, relativePath.find('/'));
-  for (const auto root : ROOTS) {
-    if (equalsLowerAscii(name, root)) return true;
+  const size_t slash = relativePath.find('/');
+  if (isDirectory || slash != std::string_view::npos) {
+    const std::string_view name = relativePath.substr(0, slash);
+    for (const auto skippedDirectory : skippedDirectories) {
+      if (FsHelpers::equalsIgnoreAsciiCase(name, skippedDirectory)) {
+        return true;
+      }
+    }
+    return false;
   }
-  return false;
+  return FsHelpers::isDeviceTextFile(relativePath);
 }
 
 std::string stemOf(const std::string& name) {
@@ -258,15 +255,6 @@ bool priorPathLess(const PriorEntry& a, const PriorEntry& b) {
 
 bool priorSizeLess(const PriorEntry& a, const PriorEntry& b) {
   return a.fileSize < b.fileSize || (a.fileSize == b.fileSize && priorOrdinal(a) < priorOrdinal(b));
-}
-
-uint32_t fnv1a32(const char* data, const size_t len) {
-  uint32_t hash = 2166136261u;
-  for (size_t i = 0; i < len; i++) {
-    hash ^= static_cast<unsigned char>(data[i]);
-    hash *= 16777619u;
-  }
-  return hash;
 }
 
 // Sentinel written into a staged record whose book matched no previous path. A
@@ -537,7 +525,7 @@ void walk(WalkState& st, HalFile& dir, const std::string& path, const int depth)
     if (isDir && !mangaFolder) {
       if (depth >= LIBRARY_MAX_DEPTH) continue;
       const std::string childPath = joinLibraryPath(path, name);
-      if (isLibrarySkipped(childPath)) continue;
+      if (isLibrarySkipped(childPath, /*isDirectory=*/true)) continue;
       // SdFat trims these characters during path lookup. Scan the directory
       // that the stored book paths will open.
       if (name.front() == ' ' || name.back() == ' ' || name.back() == '.') {
@@ -549,7 +537,8 @@ void walk(WalkState& st, HalFile& dir, const std::string& path, const int depth)
       if (st.failed || st.books >= CLIX_MAX_RECORDS) break;
       continue;
     }
-    if (!mangaFolder && !isLibraryBookFile(name)) continue;
+    const std::string fullPath = joinLibraryPath(path, name);
+    if (!mangaFolder && !isLibraryBookFile(fullPath)) continue;
 
     // A zero-length book is a dangling directory entry: the name enumerates but
     // the contents do not exist. Counted rather than silently dropped.
@@ -568,7 +557,7 @@ void walk(WalkState& st, HalFile& dir, const std::string& path, const int depth)
       st.unreadableSkipped++;
       continue;
     }
-    const uint64_t key = (static_cast<uint64_t>(fnv1a32(name.data(), name.size())) << 32) | size;
+    const uint64_t key = (static_cast<uint64_t>(fnv1a::hash(name.data(), name.size())) << 32) | size;
     if (st.dedupKeys != nullptr) {
       uint64_t* const end = st.dedupKeys + st.activeDedupCount;
       uint64_t* const slot = std::lower_bound(st.dedupKeys + dedupBase, end, key);
@@ -603,7 +592,11 @@ void walk(WalkState& st, HalFile& dir, const std::string& path, const int depth)
       st.folderId++;
       folderEmitted = true;
     }
-    if (!stageRecord(st, name, size, myFolderId, joinLibraryPath(path, name), modificationTime, mangaFolder)) break;
+    if (!stageRecord(st, name, size, myFolderId, fullPath, modificationTime, mangaFolder)) break;
+  }
+  if (listingCutShort(dir)) {
+    LOG_ERR("LIBIDX", "listing of %s cut short", path.c_str());
+    st.failed = true;  // the shelf would miss the books after it
   }
 }
 
@@ -1110,12 +1103,12 @@ bool emitIndex(const char* folderStagePath, WalkState& st, const uint16_t* order
 
 const char* libraryIndexPath() { return INDEX_PATH; }
 
-bool isLibrarySkippedFolder(const std::string_view path) { return isLibrarySkipped(path); }
+bool isLibrarySkippedFolder(const std::string_view path) { return isLibrarySkipped(path, /*isDirectory=*/true); }
 
 bool isLibraryBookFile(const std::string_view path) {
   // Match the walk's exclusions in every path component. A lone "." names the folder itself.
   const std::string_view relativePath = normalizeLibraryRootAliases(path);
-  if (isLibrarySkipped(relativePath, true)) return false;
+  if (isLibrarySkipped(relativePath, /*isDirectory=*/false, /*isNormalizedPath=*/true)) return false;
   size_t start = 0;
   while (start < relativePath.size()) {
     const size_t slash = relativePath.find('/', start);
@@ -1124,7 +1117,6 @@ bool isLibraryBookFile(const std::string_view path) {
     if (slash == std::string_view::npos) break;
     start = slash + 1;
   }
-  if (FsHelpers::isDeviceTextFile(path)) return false;
   return FsHelpers::checkFileExtension(path, ".epub") || FsHelpers::checkFileExtension(path, ".txt") ||
          FsHelpers::checkFileExtension(path, ".md") || FsHelpers::hasXtcExtension(path) ||
          FsHelpers::hasMatchaExtension(path);
@@ -1245,7 +1237,7 @@ bool buildLibraryIndex(const char* rootPath, BuildStats& stats, const bool readM
   {
     serialization::BufferedFileWriter stageOut(st.stage, LIBRARY_IO_BUFFER_SIZE);
     st.stageOut = &stageOut;
-    if (!isLibrarySkipped(rootPath)) {
+    if (!isLibrarySkipped(rootPath, /*isDirectory=*/true)) {
       HalFile root = Storage.open(rootPath);
       if (root && root.isDirectory()) walk(st, root, rootPath, 0);
     }

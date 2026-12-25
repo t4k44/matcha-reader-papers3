@@ -1,5 +1,7 @@
 #pragma once
 
+#include <BoardConfig.h>
+
 #include <atomic>
 #include <memory>
 #include <string>
@@ -8,6 +10,7 @@
 #include "ReaderSessionReporter.h"
 #include "ReadingPace.h"
 #include "activities/Activity.h"
+#include "util/TapZones.h"
 
 class ReaderActivity : public Activity {
   friend class ActivityManager;  // turns pages for a Bluetooth remote (ActivityManager::remoteTurn)
@@ -31,6 +34,9 @@ class ReaderActivity : public Activity {
   int paceAnchorFile = -1;
   bool paceHasAnchor = false;
   std::atomic<bool> pageRendered{false};
+  // Set when a jump unloads the page, cleared by the render that loads the next one. Until then a page turn would jump
+  // over the whole chapter.
+  std::atomic<bool> chapterChanging{false};
   bool bookRemembered = false;
   void markPageRendered();
   void rememberBookOnceRendered();
@@ -93,19 +99,33 @@ class ReaderActivity : public Activity {
     return -1;
   }
 
-  // Entry points for a Bluetooth remote. A reader without them ignores the remote's turns.
-  virtual bool pageTurn(bool /*isForward*/) { return false; }
+  // Entry points for a Bluetooth remote. Pure, so every book type has to answer for each action: one
+  // it does not offer says so in its own class and in the user guide.
+  virtual bool pageTurn(bool isForward) = 0;
   // A remote turn is waiting on the render task: cut its background work short, as a key press
   // would. Called from the loop task while the render task may hold the RenderLock.
   virtual void interruptBackgroundWork() {}
-  virtual bool skipPages(int amount) { return pageTurn(amount > 0); }
-  // A Bluetooth remote asks for the reader menu (true) or a new clipping (false).
-  virtual bool remoteShortcut(bool /*readerMenu*/) { return false; }
+  // Next/Previous Chapter on a remote, and a held page key with Chapter Skip.
+  virtual bool skipPages(int amount) = 0;
+  // Sync Progress, as from the reader menu. False when there is no book to sync.
+  virtual bool startProgressSync() = 0;
+  // Before a sync or the end of the book; nothing to do in a reader without auto page turn.
+  virtual void stopAutoPageTurn() {}
+  // False when the book type offers no RemoteShortcut at all.
+  virtual bool supportsRemoteShortcuts() const = 0;
+  virtual bool remoteShortcut(RemoteShortcut shortcut) = 0;
   virtual bool isAtEndOfBook() const { return false; }
   virtual void onReturnFromEndOfBook() {}
 
   void clearEndOfBookOptionsIfNeeded();
   bool handleBackNavigation();
+#if FREEINK_CAP_TOUCH
+  // Runs a tapped grid cell's action when it is not a page turn or menu open
+  // (those use the regular touch paths). True when the tap was consumed.
+  bool handleTapZone(tap_zones::Action action);
+  // Per-reader actions; the base handles Back and Refresh.
+  virtual bool onTapZoneAction(tap_zones::Action action);
+#endif
   /** True while the end-of-book suggestion menu is on screen and owning input. */
   bool endOfBookMenuActive() const;
   /** True while a toolbar, panel or menu over the page owns the device keys: a remote turn is refused. */
@@ -115,6 +135,8 @@ class ReaderActivity : public Activity {
   bool renderEndOfBook(const char* logTag);
   void disableFastInitialRefresh() { pagesUntilFullRefresh = 0; }
   void notePageTurn(bool forward, bool succeeded);
+  // A Bluetooth remote turn: ActivityManager calls pageTurn() directly, bypassing notePageTurn().
+  void noteRemoteTurn() { pageTurned.store(true, std::memory_order_release); }
   void flushReaderSession();
 
  public:
@@ -136,6 +158,12 @@ class ReaderActivity : public Activity {
  private:
   unsigned long readingSessionStartMs = 0;
   int enterPercent = -1;  // the book's saved progress when it was opened
+  // An open counts as a session only once a page was turned or a minute passed (BookStats).
+  static constexpr unsigned long SESSION_MIN_MS = 60000;
+  unsigned long openedMs = 0;
+  std::atomic<bool> pageTurned{false};
+  bool sessionCounted = false;
+  void countSessionIfEarned(bool byTime);
   bool syncedPositionOffered = false;
   bool hyphenationPackOffered = false;
 };

@@ -9,6 +9,8 @@
 #include <span>
 #include <string>
 
+#include "FontUpload.h"
+
 // Structure to hold file information
 struct FileInfo {
   String name;
@@ -89,15 +91,23 @@ class CrossPointWebServer {
   // WebSocket upload state
   void onWebSocketEvent(uint8_t num, WStype_t type, uint8_t* payload, size_t length);
   static void wsEventCallback(uint8_t num, WStype_t type, uint8_t* payload, size_t length);
+  void startWsUpload(uint8_t num, const String& msg);
+  void receiveWsUpload(uint8_t num, const uint8_t* payload, size_t length);
+  void finishWsUpload(uint8_t num);
   void abortWsUpload(const char* tag);
 
   // File scanning
-  void scanFiles(const char* path, const std::function<void(FileInfo)>& callback) const;
-  String formatFileSize(size_t bytes) const;
+  // False when the folder could not be listed in full (low heap, card error): the entries given are not all.
+  bool scanFiles(const char* path, const std::function<void(FileInfo)>& callback) const;
   bool isEpubFile(const String& filename) const;
 
   // Dispatches every route from one table, defined in the .cpp file.
   class RouteHandler;
+
+  static void sendStaticContent(WebServer* server, const char* data, size_t len, const char* etag,
+                                const char* contentType);
+  // Frees the parsed arguments, which hold the whole JSON body, before the handler returns.
+  static void releaseRequestArguments(WebServer* server);
 
   // Request handlers
   void handleRoot() const;
@@ -113,6 +123,7 @@ class CrossPointWebServer {
   // closes the file.
   void streamFileToClient(HalFile& file) const;
   void handleUpload(UploadState& state) const;
+  void startUpload(UploadState& state) const;
   void handleUploadPost(UploadState& state) const;
   void handleCreateFolder() const;
   void handleRename() const;
@@ -135,21 +146,12 @@ class CrossPointWebServer {
   void handleFontList() const;
   void handleFontUpload();
   void handleFontUploadData();
+  void startFontUpload(const HTTPUpload& part);
   void handleFontDelete();
 
-  // Font upload state
-  struct FontUploadState {
-    HalFile file;
-    std::string familyName;
-    std::string filePath;
-    bool valid = false;
-    bool magicChecked = false;
-    bool isVector = false;  // .ttf/.otf upload (PSRAM boards only) vs .cpfont
-    size_t bytesWritten = 0;
-    static constexpr size_t BUFFER_SIZE = 4096;
-    std::unique_ptr<uint8_t[]> buffer;
-    size_t bufferPos = 0;
-  } fontUpload;
+  FontUpload fontUpload;
+  static constexpr const char* NO_FONT_FILE = "No file received";
+  const char* fontUploadError = NO_FONT_FILE;  // nullptr if the last upload put its font in place
 
   // OPDS server handlers
   void handleGetOpdsServers() const;
@@ -162,7 +164,9 @@ class CrossPointWebServer {
   void handleDeleteWifiNetwork();
 
   // Missing or malformed JSON sends a 400 response and returns false.
-  bool readJsonBody(JsonDocument& out) const;
+  // How a bad body is reported: the settings pages show the text, plugins read the JSON.
+  enum class ErrorFormat : uint8_t { Json, Text };
+  bool readJsonBody(JsonDocument& out, ErrorFormat format = ErrorFormat::Json) const;
   void sendJson(const JsonDocument& doc) const;
   bool rejectIfPluginsDisabled() const;
   void handlePluginList() const;  // GET  /api/plugins   -> discovered plugins

@@ -19,8 +19,35 @@ TEST(BleActionNumbersTest, ActionValuesNeverChange) {
   EXPECT_EQ(static_cast<int>(Action::SaveQuote), 6);
   EXPECT_EQ(static_cast<int>(Action::Confirm), 7);
   EXPECT_EQ(static_cast<int>(Action::Back), 8);
+  EXPECT_EQ(static_cast<int>(Action::Sleep), 9);
+  EXPECT_EQ(static_cast<int>(Action::Refresh), 10);
+  EXPECT_EQ(static_cast<int>(Action::ToggleLight), 11);
+  EXPECT_EQ(static_cast<int>(Action::NightMode), 12);
+  EXPECT_EQ(static_cast<int>(Action::Bookmark), 13);
+  EXPECT_EQ(static_cast<int>(Action::Footnotes), 14);
+  EXPECT_EQ(static_cast<int>(Action::Dictionary), 15);
+  EXPECT_EQ(static_cast<int>(Action::Sync), 16);
+  EXPECT_STREQ(actionName(Action::Sleep), "sleep");
+  EXPECT_STREQ(actionName(Action::Sync), "sync");
   EXPECT_EQ(makeBinding(0x030102, false, Action::NextChapter), 0x30030102u);
   EXPECT_EQ(makeBinding(0x030008, true, Action::PrevChapter), 0x41030008u);
+}
+
+// Actions 0-15 keep the slot they had when an action was four bits; higher ones use bits 26-27.
+TEST(BleActionNumbersTest, SixBitActionsKeepOldSlots) {
+  for (uint32_t action = 0; action <= 63; ++action) {
+    for (const bool hold : {false, true}) {
+      const Binding b = makeBinding(0x0301FF, hold, static_cast<Action>(action));
+      EXPECT_EQ(static_cast<uint32_t>(actionOf(b)), action);
+      EXPECT_EQ(b & kCodeMask, 0x0301FFu);
+      EXPECT_EQ((b & kHoldBit) != 0, hold);
+      EXPECT_EQ(b & kAnyReportBit, 0u);
+      EXPECT_EQ(valid(b), action != 0 && action <= static_cast<uint32_t>(kLastAction));
+      if (action <= 15) {
+        EXPECT_EQ(b, 0x0301FFu | (hold ? 1u << 24 : 0u) | action << 28);
+      }
+    }
+  }
 }
 
 TEST(BleBindingTableTest, KeyIdentityReadsAsTheKeyCode) {
@@ -45,7 +72,7 @@ TEST(BleBindingTableTest, FullTableRefusesAndGarbageIsNotValid) {
   EXPECT_TRUE(learn(t, Action::NextPage, 0x030000 + 32 + 2, false));
   EXPECT_EQ(lookup(t, 0x030000 + 32 + 2, false), Action::NextPage);
   EXPECT_EQ(t.count, 3);
-  // A full table (eight slots read back from the card) says so instead of overwriting.
+  // A full table (every slot read back from the card) says so instead of overwriting.
   t.count = kMaxBindings;
   for (uint8_t i = 0; i < t.count; ++i) {
     t.bindings[i] = makeBinding(0x010000 + i + 1, (i & 1) != 0, Action::NextPage);
@@ -56,8 +83,8 @@ TEST(BleBindingTableTest, FullTableRefusesAndGarbageIsNotValid) {
 
   EXPECT_TRUE(valid(makeBinding(0x030102, true, Action::PrevChapter)));
   EXPECT_FALSE(valid(makeBinding(0x030102, false, Action::None)));
-  EXPECT_FALSE(valid(0x90030102u)) << "action out of range";
-  EXPECT_FALSE(valid(0x18030102u)) << "unknown bit";
+  EXPECT_TRUE(valid(makeBinding(0x030102, false, kLastAction)));
+  EXPECT_FALSE(valid(0x18030102u)) << "action out of range";
   EXPECT_FALSE(valid(makeBinding(0x030100, false, Action::NextPage))) << "a zero value is a release, not a button";
 }
 
@@ -136,6 +163,33 @@ TEST(BleBindingTableTest, MappingOneActionPreservesOtherButtonsAndRemotes) {
   Binding binding;
   EXPECT_FALSE(find(*first, Action::NextPage, binding));
   EXPECT_EQ(lookup(*second, 0x030001, false), Action::NextPage);
+}
+
+TEST(BleBindingTableTest, DoublePressIsItsOwnSlotAndShowsItsButton) {
+  for (const uint32_t code : {0x030004u, 0x000102u, 0x010701u, 0xFFFF43u}) {
+    EXPECT_FALSE(isDouble(code));
+    EXPECT_TRUE(isDouble(doubleCode(code)));
+    EXPECT_EQ(doubleCode(doubleCode(code)), code);
+    RemoteTable t{};
+    ASSERT_TRUE(learn(t, Action::NextPage, code, false));
+    ASSERT_TRUE(learn(t, Action::Sleep, code, true));
+    ASSERT_TRUE(learn(t, Action::Sync, doubleCode(code), false));
+    EXPECT_EQ(t.count, 3);
+    EXPECT_EQ(lookup(t, code, false), Action::NextPage);
+    EXPECT_EQ(lookup(t, code, true), Action::Sleep);
+    EXPECT_EQ(lookup(t, doubleCode(code), false), Action::Sync);
+    Binding b;
+    ASSERT_TRUE(find(t, Action::Sync, b));
+    EXPECT_TRUE(valid(b));
+    char tap[16], twice[16];
+    formatCode(tap, sizeof tap, makeBinding(code, false, Action::Sync));
+    formatCode(twice, sizeof twice, b);
+    EXPECT_STREQ(tap, twice);
+  }
+  // A built-in slot that takes any report id still means a tap only.
+  const auto* free3 = defaultTableFor("Free3");
+  ASSERT_NE(free3, nullptr);
+  EXPECT_EQ(lookup(*free3, doubleCode(0x010102), false), Action::None);
 }
 
 TEST(BlePageActionTest, DefaultKeysTurnUntilADirectionIsLearned) {

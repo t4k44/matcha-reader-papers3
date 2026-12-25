@@ -97,7 +97,7 @@ You can change what the front buttons do in **[Controls Settings](#367-controls)
 
 ### Taking a Screenshot
 
-Press **Power** and **Side Down** together. The screenshot is saved in the `screenshots` folder on the SD card. A screenshot taken inside a book goes into a subfolder named after the book.
+Press **Power** and **Side Down** together (default). The screenshot is saved in the `screenshots` folder on the SD card. A screenshot taken inside a book goes into a subfolder named after the book. You can change **Power + Down** in **Settings → Controls → Power button**.
 
 While reading, you can also press **Confirm** to open the reader menu and choose **Take screenshot**.
 
@@ -120,12 +120,13 @@ The X4 Pro and the M5Stack Paper Mono have a built-in light. On the X4 Pro you c
 * **Open the panel:** Swipe down from the top edge of the screen. This works on almost every screen, including Home, Browse Files and a book. Tapping the status bar at the top also opens it.
 * **Adjust the light:** Drag the **Brightness** and **Warmth** sliders. The light changes as you drag.
 * **Turn the light on or off:** Tap the **Light** button in the row of quick buttons, or press **Confirm**. The same row has **Dark**, **Refresh**, **Rotate** and **Touch**, and on devices with Bluetooth a **Bluetooth** button for the page turner. Each icon shows the current state, and a black button means the setting is on. For example, **Dark** shows a moon when dark mode is on and a sun when it is off, and **Rotate** shows the current orientation. With **Touch** off, a tap in the middle of a page no longer opens the reader menu; swipe down from the top edge to turn touch back on.
+* **Slide along the screen edge:** Turn on **Edge Swipes for Light** in **Settings → Controls → Taps and gestures** (off by default). While reading with the light on, slide a finger up or down along the left edge of the screen to change the brightness. On devices with warmth, the right edge changes the warmth. Start away from the top and bottom of the screen.
 * **Use the buttons:** While the panel is open, **Side Up**/**Side Down**, **Left**/**Right** and the page-turn buttons change the brightness. Hold a button to keep changing it. On devices with side buttons on the edge, the upper button always makes the light brighter.
 * **Close the panel:** Swipe up, tap below the panel, or press **Back**.
 * **Quick on/off (X4 Pro only):** Double-click **Power**. This shortcut is **Double click** in **Settings → Controls → Power button** and is set to **Frontlight** by default.
 
 > [!NOTE]
-> The daytime brightness and warmth are not in **[Display Settings](#362-display)** on purpose. The pull-down panel is the only place to change them. The night levels are also in **Light Schedule** below.
+> The daytime brightness and warmth are not in **[Display Settings](#362-display)** on purpose. Change them in the pull-down panel or with the edge swipes above. The night levels are also in **Light Schedule** below.
 
 If the light stays off after the device wakes from sleep, check **Restore Light on Wake** in **Settings → Sleep**. It is on by default. Turn it off if you want the light to stay off after waking until you switch it on yourself. A [Light Schedule](#light-schedule) can still turn it on when a night starts.
 
@@ -223,6 +224,8 @@ On a device with buttons only, the cursor moves in one loop through the whole sc
 * **Confirm** on a bottom tab opens that screen. **Confirm** on the tab you are already on sends the cursor back to the first top tab.
 * **Back** leaves the screen. Hold **Back** to go to Home.
 
+On the File Transfer address screen and on Calibre Wireless, the File Transfer tab stays filled. Tapping it, or pressing **Confirm** on it, goes back to the File Transfer menu. In the OPDS catalog, tapping it does the same.
+
 A grey outline shows where the cursor is, whether on a cover, a row or a tab.
 
 When saved reading progress is available, Lyra shows the percentage and a progress bar below the book title and author.
@@ -240,7 +243,7 @@ Files and folders whose names start with a dot are hidden. To show them, turn on
 * **Move through the list:** Use **Left** or **Side Up** to move up, and **Right** or **Side Down** to move down. Hold a button to jump a page at a time.
 * **Open:** Press **Confirm** to open a folder or start reading a book. A `.bmp` file opens in the image viewer. A manga folder or `.matcha` file opens as a book.
 * **Go back:** Press **Back** to go up one folder. Hold **Back** to jump to the top of the card.
-* **Delete or rename:** Hold **Confirm** on a file or folder for one second. A menu offers **Open**, **Delete** and **Rename**. The device asks before it deletes anything. Deleting a folder deletes everything in it.
+* **Delete or rename:** Hold **Confirm** on a file or folder for one second. A menu offers **Open**, **Delete** and **Rename**. The device asks before it deletes anything. Deleting a folder deletes everything in it. If a rename is not possible, for example because another file has the name, the message **Could not save** appears and nothing changes.
 
 In the cover Library (**Matcha Covers**), Browse Files opens from the folder button at the top right. On devices with buttons only, go up to the title and press **Right** to select the folder button, then **Confirm**. Press **Back** at the top of the card to return to the Library. Themes other than **Cover Grid** also keep **Browse Files** as its own entry on Home. The **CrossPoint List** Library has the same folder button (see [3.4](#34-library-screen)).
 
@@ -263,7 +266,7 @@ The list keeps an index of up to 4,096 books on the SD card, so you can find a b
 * **Author** groups books by author.
 * The folder button at the top right opens Browse Files. With buttons, press **Right** on the tabs to select it, then **Confirm**. Press **Back** at the top of the card to return to the list.
 
-`My Clippings.txt` and `crash_report.txt` are not listed. They stay in **Browse Files**.
+`My Clippings.txt`, `crash_report.txt` and `reset_report.txt` in the main folder of the SD card are not listed. They stay in **Browse Files**.
 
 On a device with buttons only:
 
@@ -295,6 +298,7 @@ For the Wi-Fi modes, the device starts a small web server and shows an address. 
 
 * The web page lets you download files from the device, e.g. books or screenshots, without a cable.
 * The web server also supports **WebDAV**, so you can open the device as a network drive in your computer's file manager.
+* When you move or rename a book in the web file manager or over WebDAV, its reading position, bookmarks and clippings move with it.
 * When you have joined a network, the screen shows Wi-Fi signal bars.
 * To update an EPUB, TXT or Markdown book, upload the new version with the same file name, or copy it over the old one by USB or on the SD card. Your reading position, bookmarks and the book's own settings are kept; the book is prepared again the next time you open it. If chapters were added or removed before your place, the position can land in a different chapter.
 
@@ -402,7 +406,7 @@ any profile of **Settings → Reader → Text Settings**.
 
 - **Refresh Frequency**: How often the whole screen flashes black and white while you read. A full refresh clears the
   faint leftovers of earlier pages (ghosting). Choose every **1**, **5**, **10**, **15** (default) or **30** pages, or
-  **Never**. In manga each panel step counts as a page. On the EEGO A4 the menus follow it too: after that many screen
+  **Never**, which turns these regular full refreshes off. In manga each panel step counts as a page. On the EEGO A4 the menus follow it too: after that many screen
   changes they get one full refresh, because its menus otherwise slowly turn grey.
 
 - **UI Theme**: The look of the menus.
@@ -422,7 +426,8 @@ any profile of **Settings → Reader → Text Settings**.
 - **Light Schedule** (devices with a frontlight): turns the light on dim, and warm where supported, at night, and off
   in the morning. See [Light Schedule](#light-schedule).
 
-- **Night Mode** (off by default): White text on black, on every screen.
+- **Night Mode** (off by default): White text on black, on every screen. On screens that cannot show gray in Night
+  Mode, pictures in EPUB books are drawn as a dot pattern, as with **Images → Black & White**.
 
 - **Show Hidden Files** (off by default): Shows files and folders whose names start with a dot (`.`) in the file
   browser.
@@ -516,6 +521,20 @@ to that book only.
   shows sample text in that profile's script with the current settings, and the options sit below it.
   - **Font**: the reading font. **Noto Serif** is built in. Fonts you add to the SD card are listed with it, and
     **Manage Fonts** is at the bottom. The list scrolls when it does not fit on the screen.
+    - **Book Font** (the default, X4 Pro and other boards with PSRAM) is at the top of the list. It draws a book in
+      the fonts it ships, in horizontal and vertical text, at the sizes the book sets for headings and inline text.
+      With **Embedded Style** off, the book's fonts are still used, at your size and layout.
+      - Pick another font to use that one instead. In Settings this applies to the profile's books you have not
+        opened yet. While reading, it applies to that book only.
+      - A book without its own fonts, and any character a book font lacks, uses the font you picked before
+        **Book Font** (**Noto Serif** if you never picked one). The preview shows that font too.
+      - All of a book's font families are used while memory lasts (up to 30). TrueType and OpenType fonts work,
+        OpenType with CFF outlines included. Inside a book that ships no fonts, only WOFF fonts, or only font files
+        larger than 4 MB (common for full Japanese or Chinese fonts), the list leaves **Book Font** out.
+      - Text the book sets larger or smaller is drawn by scaling the font, so it can look slightly softer.
+      - It replaces the **Publisher Fonts** switch. The update selects **Book Font** once, also for books you have
+        already opened. If you had picked a font from the SD card and that switch was off, your font stays selected.
+        A book you had given its own SD card font keeps it.
   - **Size**: the font size. Built-in fonts and plain TTF/OTF/TTC files offer 12, 14, 16 and 18 pt. A `.cpfont`
     family offers the sizes installed for it. When **Noto Sans** on your card consists only of Chinese or Japanese
     versions, a book offers the sizes of the version it uses, e.g. `NotoSansSC` for a simplified-Chinese book.
@@ -557,6 +576,10 @@ to that book only.
   - **STYLE**:
     - **Focus Reading** (off by default): prints the start of each word in bold to guide the eye, like Bionic
       Reading.
+    - **Reading Guidelines** (off by default): draws a thin line under each line of text, or on the left of each
+      column in vertical text. Headings, tables and blank lines get no line. In vertical text, a column counts as a heading
+      when its text is at least 1.25 times the normal size. With tight line spacing, the line can touch the letters or
+      the furigana of the next line.
     - **Hyphenation** (off by default): splits long words at the end of a line. With it on, Korean text may also break
       between syllables, without a hyphen. With it off, Korean breaks only at spaces. English rules are built in.
       Rules for 35 more languages can each be downloaded as a small file: Afrikaans, Albanian, Belarusian, Bulgarian,
@@ -571,23 +594,18 @@ to that book only.
       Polish, Portuguese, Swedish, Finnish, Russian and Ukrainian rules built in: after updating, books in these
       languages have no hyphenation until you download the rules, and each book's pages are laid out again the first
       time you open it.
-    - **Embedded Style** (on by default): uses the book's own formatting (its CSS).
-    - **Publisher Fonts** (off by default, X4 Pro and other boards with PSRAM): draws a book in the fonts it
-      ships, in horizontal and vertical text, at the sizes the book sets for headings and inline text. All
-      of a book's font families are used while memory lasts (up to 30); any character a book font lacks
-      uses your font. Works
-      only with **Embedded Style** on. TrueType and OpenType fonts only (OpenType with CFF outlines included): books that ship only WOFF fonts keep
-      your font, and so does a font file larger than 4 MB (common for full Japanese or Chinese fonts). Text
-      the book sets larger or smaller is drawn by scaling the font, so it can look slightly softer.
+    - **Embedded Style** (on by default): uses the book's own formatting (its CSS), in horizontal and vertical text.
+      This includes rules for an element inside another one, such as a paragraph inside a note. Text that the book
+      hides with its CSS is not shown. When this is off, that text is shown.
     - **Text Anti-Aliasing** (on by default): smooth grey edges on letters, furigana included. The grey appears
       about half a second after a page turns. Turning pages faster than that skips it.
-  - The Japanese and Chinese profiles list only **Embedded Style**, **Publisher Fonts** and **Text Anti-Aliasing**
+  - The Japanese and Chinese profiles list only **Embedded Style** and **Text Anti-Aliasing**
     under **STYLE**.
   - While a book is shown vertically, **LAYOUT** lists only **Line Spacing**, **Character spacing** and
     **Screen Margin**, the settings vertical text uses, plus the vertical text setting, **Furigana** and
     **Underline Dictionary Words**.
 
-- **Text profiles**: each of the five profiles keeps its own **font**, **Publisher Fonts** choice, **font size**,
+- **Text profiles**: each of the five profiles keeps its own **font** (**Book Font** included), **font size**,
   **line spacing**, **character spacing** and **word spacing** (the Japanese and Chinese profiles also their
   vertical text setting, **Furigana** and **Underline Dictionary Words**), so a font that suits Japanese leaves your
   English books alone. A book uses the profile of its language: Japanese, traditional Chinese (Cantonese too), simplified Chinese, or Korean (a book
@@ -643,6 +661,7 @@ to that book only.
   - **Placeholder**: shows only the picture's description text.
   - **Suppress**: leaves them out.
   - **Black & White**: draws them as a black-and-white dot pattern, so pages with pictures turn as fast as text pages.
+    This also applies to vertical text.
 
 - **Reader Menu Style**: How the reader menu looks: **List** (default), a full-screen list, or **Toolbar**, a dock
   at the bottom of the page.
@@ -660,13 +679,14 @@ Which rows you see depends on your device. Touch devices hide the rows that only
 The rows are grouped by the control they change. Each one is described further down.
 
 - **Home Button Gestures** (devices with a Home key)
-- **Power button**: **Short click**, **Double click** (X4 Pro), and **Power + Up**.
+- **Power button**: **Short click**, **Double click** (X4 Pro), **Power + Up** and **Power + Down**.
 - **Front buttons** (button devices): **Remap Front Buttons**, **Orient Front Buttons**, **Short Back to File
   Browser**, **Page turn long press** and **Menu long press**.
 - **Side buttons**: **Upper Side Button in Reader**, **Lower Side Button in Reader** and **Page turn long press**.
   **Page turn long press** is the same setting in both groups.
-- **Taps and gestures**: **Touch Reader Controls**, the page-turn gestures, **Show Reader Menu** and **Tilt Page
-  Turn** (devices with a motion sensor, e.g. the X3).
+- **Taps and gestures**: **Touch Reader Controls**, **Tap Zones**, the swipe rows,
+  **Edge Swipes for Light** (touch devices with a frontlight) and **Tilt Page Turn** (devices with a motion sensor,
+  e.g. the X3).
 - The other rows, such as **Haptic Feedback** and **Slide Switch** (BOOX Picco), stay directly in Controls.
 
 - **Remap Front Buttons** (button devices, in Front buttons): Choose what each button below the screen does.
@@ -692,8 +712,9 @@ The rows are grouped by the control they change. Each one is described further d
   - Horizontal books in any language are **not** affected.
 
   It changes page turning only, on buttons, taps and swipes alike. Menus and Word Lookup keep their usual
-  directions. It is one setting for all books. While it applies, **Inverted Tap** and **Inverted Swipe** add
-  nothing, so the two do not cancel each other out.
+  directions. It is one setting for all books. While it applies, **Inverted Swipe** adds nothing, so the two do not
+  cancel each other out. [Tap zones](#tap-zones) swap sides only when **Next Page** is on the right of **Previous
+  Page**. A grid you already set up from right to left stays as it is.
 
 - **Back Resumes Last Book** (off by default; X3, X4 and X4 Classic): On the Home screen, **Back** reopens the book
   you read last, and its hint reads **Resume**.
@@ -712,7 +733,7 @@ The rows are grouped by the control they change. Each one is described further d
 - **Home Button Gestures** (devices with a Home key): What a tap, a double tap and a long press on the Home key
   do. Each can be **Off**, **Home**, **Page Turn**, **Refresh Screen**, **Links and footnotes**,
   **Confirm**, **KOSync**, **Bookmark**, **Dictionary**, **Reader Menu**, **Toggle Frontlight**, **Create
-  Clipping**, **Sync Insights & Clock** or **Sync Clock**. A tap is **Home** by default.
+  Clipping**, **Sync Insights & Clock**, **Sync Clock** or **Browse Files**. A tap is **Home** by default.
 
 - **Page turn long press**: What holding a page-turn button does.
   - **Off** (default): nothing extra.
@@ -730,9 +751,12 @@ The rows are grouped by the control they change. Each one is described further d
   - **Links and footnotes**: hold about 0.4 seconds to open the page's links and footnotes.
 
 - **Power + Up** (off by default): What pressing Power and the upper side button together does. The options are those
-  of the side buttons, without **Default**. **Sleep**, **Refresh Screen** and the syncs work on any screen; the
+  of the side buttons, without **Default**. **Sleep**, **Refresh Screen**, **Home**, **Confirm** and the syncs work on any screen; the
   other options only while reading. See
   [Syncing the Clock](#syncing-the-clock).
+
+- **Power + Down** (Screenshot by default): What pressing Power and the lower side button together does. It can take a
+  screenshot, go **Home**, act as **Confirm**, or run the same actions as **Power + Up**.
 
 - **Double click** (X4 Pro, in Power button): What a quick double click of Power does. It offers the **Short click**
   actions plus **Frontlight**, the default, which switches the light on or off. **Off** lets a single click act at
@@ -753,33 +777,52 @@ The rows are grouped by the control they change. Each one is described further d
     downloads the other devices'. The stats need a CrossPoint Sync account; without one only the clock is set. The
     device restarts at the end; started in a book, it reopens the book.
   - **Sync Clock**: sets the clock from the internet.
+  - **Home**: returns to Home.
   - **Confirm** (touch devices only): works like a Confirm button.
-  - **Bookmark**, **KOSync** and **Reader Menu** (touch devices without a Home key): add or remove a bookmark, start
-    a sync, or open the reader menu.
+  - **Bookmark**, **KOSync** and **Reader Menu** (touch devices without a Home key, and the EEGO A4): add or remove a
+    bookmark, start a sync, or open the reader menu.
 
 - **Tilt Page Turn** (devices with a motion sensor): Tilt the device to turn pages: **Off** (default), **Normal** or
   **Inverted**.
 
 - **Touch Reader Controls** (on by default, touch devices only): Lets touching the page turn it while reading. When
-  off, taps and swipes no longer turn pages, but tapping the centre for the menu and holding a word still work. When
-  on, two more rows set each direction.
+  off, taps and swipes no longer turn pages, tap zones do nothing and links do not open. Tapping a word looks it up and
+  holding a word starts a clipping. To turn touch back on, use this setting or, on devices with a frontlight, swipe down
+  from the top edge and tap **Touch**.
 
-  - **Next Page** and **Previous Page**: **Tap & Swipe**, **Tap Only**, **Swipe Only** (default), **Inverted Tap**,
-    **Inverted Swipe** or **Disabled**.
-    - Taps: the left third of the page goes back and the rest goes forward. The centre opens the menu. When only one
-      direction uses taps, the whole page turns that way.
-    - Swipes: swipe left to go forward and right to go back.
-    - The **Inverted** choices swap these. For vertical books and manga, **Reversed page turn** does the same and
-      also covers the buttons.
+- <a id="tap-zones"></a>**Tap Zones** (touch devices only): Divides the page into a grid of 3×3 cells. Tap a cell on
+  this screen and choose what a tap there does while reading:
+  - **None**, **Previous Page**, **Next Page**, **Reader Menu**, **Refresh Screen** or **« Back** (leaves the book,
+    goes back to where you were after following a link, or returns from a manga panel to the full page).
+  - **Toggle Bookmark** and **Bookmarks**.
+  - **Text Settings**: does nothing in manga and XTC books.
 
-- **Show Reader Menu** (touch devices): How the reader menu opens: **Off**, **Tap** (default, tap the centre) or,
-  on devices with a Home key, **Swipe Up**. With **Off** you can still open it by swiping down from the top edge,
-  with the Home key, or with a button set to open it.
+  By default only the centre cell does something: it opens the reader menu. At least one cell must open the reader
+  menu. The reset button at the top right brings back the default. Right-to-left books (Hebrew, Arabic, Persian) use
+  the grid mirrored.
 
-- **Tap to look up** (no setting of its own): When neither page direction uses taps, or **Touch Reader Controls** is off, a
-  short tap on a word looks it up, and holding a word starts a clipping that you drag out with your finger. Tapping a link still follows it, and
-  tapping empty space in the centre opens the reader menu. In the centre, a tap up to a line away from text still
-  looks up the nearest word, so a slightly missed word does not open the menu. In manga, holding inside a speech bubble still looks up
+  When you update, your old choices for taps and swipes are kept: tapping to turn pages becomes a tap zone grid. The
+  old **Show Reader Menu** choice **Off** is gone, and the centre cell opens the menu. To move the menu, set another
+  cell to **Reader Menu** first and then change the centre cell.
+
+- **Swipe for Next Page** and **Swipe for Previous Page** (touch devices): **On** (default), **Off** or **Inverted
+  Swipe**. Swipe left to go forward and right to go back. To swap the directions, set both rows to **Inverted
+  Swipe**. Right-to-left books (Hebrew, Arabic, Persian) swap them by default. For vertical books and manga,
+  **Reversed page turn** does the same and also covers the buttons.
+
+- **Swipe Up for Reader Menu** (devices with a Home key, off by default): Swiping up from the bottom edge opens the
+  reader menu. On devices without a frontlight, swiping down from the top edge also opens it; with a frontlight that
+  swipe opens the [light panel](#control-center-and-frontlight).
+
+- **Edge Swipes for Light** (touch devices with a frontlight, off by default): While reading with the light on, slide
+  a finger along the left edge of the screen for brightness and along the right edge for warmth. See
+  [Control Center and frontlight](#control-center-and-frontlight).
+
+- **Tap to look up** (no setting of its own): When no tap zone turns pages, or **Touch Reader Controls** is off, a
+  short tap on a word looks it up, and holding a word starts a clipping that you drag out with your finger. With **Touch
+  Reader Controls** on, tapping a link still follows it, and a cell with another action, such as **Bookmarks**, does
+  that action. In a **Reader Menu** cell, tapping empty space opens the menu. A tap up to a line away from text looks
+  up the nearest word, so a slightly missed word does not open the menu. In manga, holding inside a speech bubble still looks up
   the text.
 
 - **Short Back to File Browser** (off by default, button devices): Swaps what Back does in a book. A short press
@@ -794,12 +837,22 @@ The rows are grouped by the control they change. Each one is described further d
   3. **Paired Remotes** lists the remotes you have saved. Select a row marked **Forget** to remove that remote.
 
   The remote works right away with its default buttons. To choose what each button does, open **Map Buttons** (it needs a connected remote):
-  1. Select an action: **Next Page**, **Previous Page**, **Next Chapter**, **Previous Chapter**, **Confirm**, **Back**, **Reader Menu** or **Create Clipping**.
-  2. Press the remote button you want for it within 15 seconds.
-  3. A short tap and a hold (0.7 seconds or longer) count as two different buttons, so one remote button can do two jobs. Some remotes never report that the button was let go. In that case the device waits the full 15 seconds and saves the press as a tap.
+  1. Select an action: **Next Page**, **Previous Page**, **Next Chapter**, **Previous Chapter**, **Confirm**, **Back**, **Reader Menu**, **Create Clipping**, **Bookmark**, **Links and footnotes**, **Dictionary**, **Sync Progress**, **Sleep**, **Refresh Screen**, **Night Mode** or **Toggle Frontlight** (only on devices with a light).
+  2. Within 15 seconds, tap, hold or double press the remote button you want for it.
+  3. A short tap, a hold (0.7 seconds or longer) and a double press count as three different buttons, so one remote button can do three jobs. For a double press, press the button twice quickly. Some remotes never report that the button was let go. In that case the device waits the full 15 seconds and saves the press as a tap.
 
   Good to know:
-  - Each button can do one thing. Mapping it again replaces the old action.
+  - Remote buttons work only while a book is open.
+  - **Bookmark** adds a bookmark to the page, or removes it. **Links and footnotes** shows the links and footnotes of the chapter, if it has any. After you follow one, the same button takes you back to the page you came from.
+  - The remote does not work while the footnotes or the dictionary are open. Use the screen or the buttons of the device there. The remote works again when you are back on the page.
+  - **Bookmark**, **Links and footnotes**, **Dictionary**, **Reader Menu** and **Create Clipping** work in EPUB, TXT and Markdown books.
+  - In EPUB, TXT and Markdown books, **Next Chapter** goes to the next chapter. **Previous Chapter** goes to the start of the current chapter first. Press it again there for the chapter before.
+  - In manga and XTC books, **Next Page** and **Previous Page** turn the page. In manga they also step through the panels. **Reversed Page Turn** does not change them. **Next Chapter** and **Previous Chapter** move 10 pages.
+  - **Sync Progress** does the same as in the reader menu and works in every book. It needs a sync account (see [KOReader Sync Quick Setup](#3611-koreader-sync-quick-setup)); without one the button does nothing. The remote does not work during the sync: if the device asks which position to use, choose it on the device. The remote connects again when the book is back.
+  - Each tap, hold or double press can do one thing. Mapping the same one again replaces the old action.
+  - On a button with a double press, a single tap works about 0.3 seconds later, because the device waits for a second press. If the remote never reports that the button was let go, it takes about 0.7 seconds. Your other buttons stay as fast as before.
+  - The device saves up to 12 mappings for each remote. When they are used up, clear one before you add another.
+  - A remote can put the device to sleep but cannot wake it, because Bluetooth is off during sleep. Hold the power button for about half a second to wake it.
   - To clear an action, hold **Confirm** on it (or long-press the row on a touch screen).
   - **Back** cancels a mapping in progress, or returns to the Bluetooth menu.
   - While reading, remote **Confirm** and **Back** work like the device buttons. With the reader menu open, the page buttons move through the menu items instead of turning pages.
@@ -856,6 +909,8 @@ Good to know:
 - Saved passwords are never shown again. A password field marked **(unchanged)** already has one stored.
 - To keep a stored password while editing, leave the password field empty.
 - You can save a hidden network here. Whether the device can then connect to it depends on the device's own Wi-Fi connection screen.
+- If the **Wi-Fi Networks** card says **Failed to load Wi-Fi networks**, press **Retry**. You can add a network once
+  the list has loaded.
 
 **Insights:** the **Edit Insights** tab of the same web page lists every book with recorded reading time. Pick a book
 to see its reading days, change a day's minutes (0 removes the day), or add a missing day. Your totals,
@@ -1097,7 +1152,7 @@ Fonts come in `.cpfont` files, one file per size. You can convert any TTF or OTF
 
 **Ways to install a font**
 
-1. **Download on the device (easiest):** Go to **Settings → Reader → Text Settings**, pick a profile, open **Font**, scroll to the bottom of the list and select **Manage Fonts**. Pick a font family to download it over Wi-Fi.
+1. **Download on the device (easiest):** Go to **Settings → Reader → Text Settings**, pick a profile, open **Font**, scroll to the bottom of the list and select **Manage Fonts**. Pick a font family to download it over Wi-Fi. If the download stops or you cancel it, the sizes that are complete stay on the card. If at least one is complete, the family shows **Update**: select it to download the missing sizes. To delete a family, including a partly downloaded one, select it and hold **Confirm** for one second (on a touch device, long-press its row), then choose **Confirm** in the dialog. Every text profile that used it as reading font, and **UI Font** if it was selected there, go back to the built-in font. On boards with PSRAM, each row says the format, `cpfont, 8-18 pt` or `TTF, any size`, and the download size of a family that is not on the card yet. On those boards the list also offers TrueType families from Google Fonts, with names that end in `-TTF` (for example `Literata-TTF`, `NotoSerifJP-TTF`, `ZenOldMincho-TTF`, `NotoSansKR-TTF`). They work at every reader size from 8 to 22 pt, as reading font and as **UI Font**, and need from under 1 MB (Latin) to 24 MB (Chinese serif) each. **Download All** and **Update All** do not include them. On those boards the list also shows fonts you copied to the card yourself, and you can delete them the same way. For which to choose for Japanese and Chinese, see [docs/sd-card-fonts.md](./docs/sd-card-fonts.md#truetype-families-from-google-fonts).
 2. **Upload from a browser:** In **File Transfer** mode, open the device's web page and use the **Fonts** tab. It takes `.cpfont` files, and on boards with PSRAM also `.ttf` and `.otf`. Choose the folder that holds the family's files. For `.ttc` files, copy them to the card instead (item 3).
 3. **Copy to the SD card:** Put each font in its own folder inside `/.fonts/` (or `/fonts/`), named like this: `.fonts/<Family>/<Family>_<size>.cpfont`, e.g. `.fonts/NotoSansSC/NotoSansSC_16.cpfont`. Ready-made `.cpfont` families are in the [crosspoint-fonts repository](https://github.com/crosspoint-reader/crosspoint-fonts).
 
@@ -1142,10 +1197,10 @@ When a book is open, the buttons switch to reading controls.
 
 | Action            | Buttons                            | Touch                                   |
 | ----------------- | ---------------------------------- | --------------------------------------- |
-| **Previous Page** | Press **Left** _or_ **Side Up**    | Tap the left third of the page, or swipe right |
-| **Next Page**     | Press **Right** _or_ **Side Down** | Tap anywhere else on the page, or swipe left |
+| **Previous Page** | Press **Left** _or_ **Side Up**    | Swipe right, or tap a [tap zone](#tap-zones) you set to **Previous Page** |
+| **Next Page**     | Press **Right** _or_ **Side Down** | Swipe left, or tap a tap zone you set to **Next Page** |
 
-On a touch device, **Next Page** and **Previous Page** in **Settings → Controls** choose whether taps, swipes or both turn the page.
+On a touch device, swipes turn the page and taps do not by default. Change this in **Settings → Controls → Taps and gestures** with **Tap Zones**, **Swipe for Next Page** and **Swipe for Previous Page**.
 
 You can give each side button a different job (e.g. Sleep or Footnotes) in **Settings → Controls → Side buttons**, under **Upper Side Button in Reader** and **Lower Side Button in Reader**. On the X4 Pro the two rows are called **Left Side Button in Reader** and **Right Side Button in Reader**.
 
@@ -1166,7 +1221,7 @@ You can also pick any chapter from the **[Reader Menu](#5-reader-menu)**.
 
 ### Auto Page Turn
 
-Auto Page Turn moves to the next page on its own, so you can read without touching the device. Open the **[Reader Menu](#5-reader-menu)**, choose **Auto Turn (Pages Per Minute)** and pick a speed: 1, 3, 6 or 12 pages per minute. Choose **Off** to stop.
+Auto Page Turn moves to the next page on its own, so you can read without touching the device. Open the **[Reader Menu](#5-reader-menu)**, choose **Auto Turn (Pages Per Minute)** and pick a speed: 1, 3, 6 or 12 pages per minute. It starts when you close the menu, in books and in manga. To stop, press **Confirm** or **Back**, or tap the middle of the page on a touch device.
 
 ### Tilt Page Turn (X3 only)
 
@@ -1178,7 +1233,7 @@ A large image gets a page to itself. If it is wider than it is tall, it is turne
 
 ### Links and footnotes
 
-Books can link to other places in the same book: chapter links, cross-references and footnotes. On a touch device, tap a link to follow it. Press **Back** to return to where you were. When a button is set to **Footnotes**, pressing it again after following a link also takes you back.
+Books can link to other places in the same book: chapter links, cross-references and footnotes. These links are underlined. In vertical text the line runs down the left side of the link. On a touch device, tap a link to follow it. Press **Back** to return to where you were. When a button is set to **Footnotes**, pressing it again after following a link also takes you back.
 
 The book remembers your way back. If the device goes to sleep, or you close the book after following a link, it reopens on the page you were reading, and **Back** still takes you to the link. It keeps up to three of these return points.
 
@@ -1204,7 +1259,7 @@ You can look up words with an offline dictionary on the SD card. To set it up:
 
 To look up a word with the buttons, choose **Look Up** in the **[Reader Menu](#5-reader-menu)**. Use **Left** and **Right** to highlight a word, then press **Confirm** to see its definition. On button-only devices you can also start a lookup by holding **Confirm**, if **Menu long press** in **Settings → Controls → Front buttons** is set to **Dictionary**.
 
-On a touch device, press and hold a word on the page. Its definition opens straight away. If your page turns use swipes only, a short tap on a word opens the definition and holding a word starts a clipping instead (see [3.6.7](#367-controls)). Page through a long definition with your page-turn gesture, and tap outside the card to close it.
+On a touch device, press and hold a word on the page. Its definition opens straight away. If no tap zone turns pages (the default), a short tap on a word opens the definition and holding a word starts a clipping instead (see [3.6.7](#367-controls)). Page through a long definition with your page-turn gesture, and tap outside the card to close it.
 
 See [docs/dictionary.md](docs/dictionary.md) for supported formats and where to find dictionaries.
 
@@ -1274,7 +1329,7 @@ The menu shows these entries, top to bottom. Some only appear when they apply to
 * **Text:** the font size (the small and large A step it down and up), the font, **Focus Reading**, and **More text settings** for the full list (word spacing, hyphenation, indents and more). Japanese and Chinese books show **Furigana** (**Pinyin / Zhuyin** in Chinese books) instead of Focus Reading, and while it is on, **Furigana Size** (40% to 70% of the text, 50% by default) for this book only.
 * **Page:** line spacing, margins, alignment and orientation as small page pictures: tap one to choose it. Japanese and Chinese books get **Vertical Text** (lines or columns) instead of alignment.
 
-With buttons, Left and Right move between the dock's controls and Select uses one. In the Text and Page panels, Up and Down choose a row, and Left and Right change it one step at a time, which reaches every value, not just the ones the pictures show. On the Text panel's Font and More text settings rows, Left and Right switch to the next panel instead; on the Page panel, go back to the dock to change panel. Back steps from a panel to the dock, and from the dock to the page.
+With buttons, Left and Right move between the dock's controls and Select uses one. In the Text and Page panels, Up and Down choose a row. On the Page panel, Left and Right move from one picture to the next, e.g. from +20% to +45% line spacing. For the values in between, open **Text → More text settings**. The page changes when you press Select or Back, which also closes the menu. On the Text panel, Left and Right turn **Focus Reading** or **Furigana** on and off; on the other rows they switch to the next panel. From the Page panel, press Down on the last row to reach the panel buttons at the bottom, then choose one with Left and Right and press Select. Back steps from a panel to the dock, and from the dock to the page.
 
 ### 5.1 Chapter Selection
 
@@ -1285,17 +1340,23 @@ Choose **Select Chapter** in the Reader Menu to see the table of contents.
 
 Press **Back** to return to the Reader Menu without changing chapter.
 
+If a book showed an empty table of contents before, the reader reads the book's table of contents again the next
+time you open it. This can take a few seconds. If the reading fails, for example for lack of memory, it is tried
+again at the next open, at most 3 times.
+
 ---
 
 ### 5.2 Bookmarks
 
 A bookmark saves your place so you can come back to it later.
 
-**To add a bookmark**, choose **Toggle Bookmark** in the Reader Menu. A short message says **Bookmark Added.** Choosing it again on the same page removes the bookmark. With the **Toolbar** menu style, tap the bookmark on the dock's chapter line instead. On button-only devices you can also hold **Confirm**, if **Menu long press** is set to **Bookmark** (see [System Navigation](#system-navigation)).
+**To add a bookmark**, choose **Toggle Bookmark** in the Reader Menu. A short message says **Bookmark Added.** Choosing it again on the same page removes the bookmark, and the message says **Bookmark Removed.** With the **Toolbar** menu style, tap the bookmark on the dock's chapter line instead; the bookmark icon changes. On button-only devices you can also hold **Confirm**, if **Menu long press** is set to **Bookmark** (see [System Navigation](#system-navigation)).
 
 **To open a bookmark**, choose **Bookmarks** in the Reader Menu, highlight one and press **Confirm**.
 
 **To rename or delete a bookmark**, hold **Confirm** on it for about a second (on a touch device, press and hold the row). Choose **Rename** or **Delete**. Delete asks you to confirm first.
+
+Each manga volume has its own bookmarks. In older versions, volumes with a dot in their path shared one list, such as `Vol. 1` and `Vol. 2`, or all volumes in a folder `Dr. Stone`. Every such volume starts with a copy of that list: delete the bookmarks that belong to another volume.
 
 ### 5.3 Clippings and Highlights
 
@@ -1303,7 +1364,7 @@ A clipping saves a passage you have selected and highlights it on the page.
 
 **With buttons:** choose **Create Clipping** in the Reader Menu. Move to the first word and press **Confirm**, then move to the last word and press **Confirm** again to save. **Back** clears the selection. Press **Back** again to leave.
 
-**With touch:** press and hold a word. Its definition opens, with a handle on each side of the word. Drag a handle to turn the lookup into a selection. If your page turns use swipes only, or Touch Reader Controls is off, holding a word starts the selection right away. Drag the handles to set the start and end, then tap one of the buttons above the selection (below it when the selection is at the top of the page): **Define** (look it up), **Translate** (with Gemini, shown once a key is saved, see [6.2](#62-page-translation)), **Clip** or **Save** (bookmark the page). When the selection holds several words, **Define** shows the word it opens on first and further words of the selection (up to ten) on the next pages. They fill in while you read; a **Loading...** page at the end means more are coming. Back or a tap outside the panel stops the lookups.
+**With touch:** press and hold a word. Its definition opens, with a handle on each side of the word. Drag a handle to turn the lookup into a selection. If no tap zone turns pages (the default), or Touch Reader Controls is off, holding a word starts the selection right away. Drag the handles to set the start and end, then tap one of the buttons above the selection (below it when the selection is at the top of the page): **Define** (look it up), **Translate** (with Gemini, shown once a key is saved, see [6.2](#62-page-translation)), **Clip** or **Save** (bookmark the page). When the selection holds several words, **Define** shows the word it opens on first and further words of the selection (up to ten) on the next pages. They fill in while you read; a **Loading...** page at the end means more are coming. Back or a tap outside the panel stops the lookups.
 
 To carry a selection onto the next page, hold the end handle on the last word for a second. A selection can cover up to three pages of the same chapter. To remove a clipping, press and hold its highlighted text.
 
@@ -1315,7 +1376,7 @@ Clippings are also added to `My Clippings.txt` in the main folder of the SD card
 
 If you use a CrossPoint Sync server, turn on **Sync Clippings** in the KOReader Sync settings. Your clippings then sync together with **Sync Progress**. With an ordinary KOSync server (**Server Type: KoSync**) the setting is ignored.
 
-**Vertical text.** Selection works the same way on vertical pages, but it moves one character at a time. A run of Latin letters or digits counts as one character. The side buttons move along a column, and **Left** and **Right** jump between columns. **Left** moves forward, in reading direction. On touch, the handles sit above and below the selection. A vertical selection can't go past the current page.
+**Vertical text.** Selection works the same way on vertical pages, but it moves one character at a time. A run of Latin letters or digits counts as one character. The side buttons move along a column, and **Left** and **Right** jump between columns. **Left** moves forward, in reading direction. On touch, the handles sit above and below the selection. A vertical selection can't go past the current page. Highlights and bookmarks saved in vertical text by an older version are checked once, by their text, the first time you open their chapter in vertical text. Highlights from a sync are checked too. Until then, these highlights are not shown in vertical text. If the text is not found nearby, the highlight stays where it was: delete it and select the text again. Text that the book hides with its CSS is no longer counted in vertical text. In a chapter with such text, a highlight, bookmark or reading position saved before the update can land later in the chapter. If a highlight is in the wrong place, delete it and select the text again.
 ## 6. Language Learning Features
 
 Matcha Reader adds tools for learning a language while you read. They were built first for **Japanese** and
@@ -1428,7 +1489,10 @@ one you were reading, in the same panel.
 
 The bottom of the entry shows which dictionary answered (e.g. `Vocab | JMdict` or `Vocab | CC-CEDICT`) and, when
 there is more than one screen to page through, which one you are on, counting the screens of every entry (e.g. 1/3). You only land on words the dictionary has. When stepping from word to word in manga, each word
-shows one entry so stepping stays quick.
+shows one entry so stepping stays quick. The word you held or picked shows all of its entries, as in a book.
+
+If the panel shows "No match found" or "Low memory - try again", **Select** (Confirm) tries again. **Back** returns
+to reading. So do a short power click and a side button, when they are set to **Word Lookup**.
 
 **Settings**
 
@@ -1571,6 +1635,25 @@ from its kana the first time you open it.
 **Text sizes.** Vertical text keeps the sizes the book sets: titles and headings are larger, notes smaller. A larger
 character takes more room down its column, and a column is as wide as the largest text in it.
 
+**Lists.** A list item has its number or bullet above its text, in its first column. All columns of the item start
+lower than the text around the list, and a list inside a list starts lower still. Numbers stand upright without a full
+stop. They count from 1 or from the number (0 or more) the book gives the list or an item. The book chooses between
+numbers, bullets and no marker. It can also choose letters (a, b or A, B) or roman numerals (i, ii or I, II):
+these take one cell, as a number does, and in horizontal text they have a full stop after them ("a.", "IV.").
+Greek letters (α, β) are shown when the reader font has them, and numbers when it does not: the built-in fonts
+have no Greek, so they show numbers. A Greek letter from a fallback font does not count. The book can also choose
+kanji or kana numbers, such as 一〇, 十, 壱拾, い, ろ, は or イ, ロ, ハ: these go down the column, one character to a
+cell, and a marker longer than the column goes on at the head of the next one. In horizontal text they have 、 after
+them. With **Embedded Style** off, numbered lists have numbers and all other lists have bullets.
+
+**Bold.** Bold kanji and kana from a font with no bold style (the built-in Japanese characters, or a `.cpfont` with
+one style) are drawn thicker, by one pixel at normal size, and in solid black. Their spacing does not change.
+
+**Tables.** Each row of a table starts a new column. Its cells follow each other down the column with a gap of two
+characters, and header cells are bold. A row too long for one column goes on in the next column, one character
+lower. Cells that span several columns or rows are shown once, in their place in the row. A table inside a table is
+shown as plain text in order.
+
 **Furigana.** The reader shows the furigana that a book already has. It cannot add furigana itself. For a book
 without them, you can add them once on a computer before copying the book to the card:
 
@@ -1651,8 +1734,9 @@ The `zh/` folder serves both scripts, because every word is stored in its simpli
 a simplified book works with the traditional pack, and the other way round. Install the one that matches what you
 study. Cantonese has its own folder because it has words a Mandarin dictionary does not list.
 
-Without a converted Chinese dictionary, the reader falls back to the basic StarDict lookup, which picks only one
-character at a time. Install or convert the dictionary first (see 6.7).
+Without a converted Chinese dictionary, the reader uses the basic StarDict lookup in horizontal text. It picks only
+one character at a time. In vertical text the lookup offers to download a dictionary instead. Install or convert the
+dictionary first (see 6.7).
 
 #### Book Language
 
@@ -1720,6 +1804,8 @@ vertical columns. Every other Chinese book opens horizontally. To open Chinese b
 in **Settings → Reader → Text Settings → Traditional Chinese** for Traditional Chinese books, or **Simplified
 Chinese** for Simplified ones, to **On** or **Off**. **Vertical Text** in the reader toolbar's **Page** panel
 (**Reader Menu Style** set to **Toolbar**) overrides it for one book and is saved with that book.
+
+Lists look the same as in vertical Japanese text: see **Lists** in [6.3 Japanese Books](#63-japanese-books).
 
 #### Fonts and the Interface
 
@@ -1980,6 +2066,10 @@ shows the language code, such as `KO`. Books with no language tag (TXT, XTC and 
 | Back | Back one screen. Hold it to go Home. |
 
 On a touch device, tap the title to open the language menu. Tap the arrows next to the month to change it.
+Tap a day you read to see how long you read that day, in the language shown. The time replaces the line under the
+month, for example "Dec 16 · 1h 12m", and the day gets a thick outline. With **All devices** on, the time is what this
+reader has stored, so a day that only the sync server knows you read shows the date without a time. Tap the day
+again, or anywhere outside the days you read, to hide it; changing the month or the language hides it too.
 
 **Refresh Insights** at the bottom of the page syncs your insights with the CrossPoint sync server and uploads the
 reading position of every book you opened on this device; see
@@ -1994,6 +2084,11 @@ days read, words looked up, sentences saved and a calendar of the days you read 
 day you started the book and the day you finished it, or "since" the start while you are still reading. On the
 calendar the start day has a dotted ring and the finish day a solid one.
 
+On a touch screen, tap a day you read to see how long you read the book that day. The time replaces the "days
+read" line under the month, for example "Dec 16 · 42m", and the day gets a thick outline. Tap the day again, or
+anywhere outside the days you read, to hide it. Tap the arrows beside the month, or press Left / Right, to see the previous or next
+month; changing the month hides the selected day.
+
 Dates are shown the way your interface language writes them, e.g. 17.10.2026 in German or 2026年10月17日 in
 Japanese (the end-of-book stamp uses the shorter 2026.10.17 there). The device stores them in one fixed format,
 so switching language changes only how they look.
@@ -2002,9 +2097,9 @@ so switching language changes only how they look.
 back and forth over the same word does not count it twice. **Sentences saved** counts the cards added to your
 sentence-mining file.
 
-A session is one opening of the book. Opening the reader menu or settings in between does not start a new one.
-Waking the device from sleep back into the book does, so an evening with a few sleeps in it shows as several
-sessions.
+A session is one opening of the book in which you turned a page or stayed on it for a minute. Opening the reader
+menu or settings in between does not start a new one. Waking the device into the book and leaving without reading
+does not count, but waking it and reading on does, so an evening with a few sleeps in it can show as several sessions.
 
 Books you read before per-book insights existed show "No reading recorded yet" until you open them again. Your
 Insights totals still include that reading.
@@ -2141,7 +2236,7 @@ book. If a book crashes while opening, the next start goes to Home on its own.
 **Broken cache or settings:** delete the `.crosspoint` folder on the SD card. This also removes your reading
 positions, saved Wi-Fi networks and settings. Your reading insights are kept. To lose less, delete only part of it:
 `settings.json` resets your settings, `state.json` resets what the device remembers between restarts, and the
-`epub_*` folders hold each book's prepared pages and reading position. A book's folder name includes its file size
-and date, so copying a changed file over a book starts that book fresh. Folders made by older firmware are renamed
-the first time the book is opened or shown, so reading positions are kept after an update. The folder of a replaced
-book stays on the card until you clear the cache.
+`epub_*` folders hold each book's unpacked text, prepared pages and reading position. A book's folder name
+includes its file size and date, so copying a changed file over a book starts that book fresh. Folders made by
+older firmware are renamed the first time the book is opened or shown, so reading positions are kept after an
+update. The folder of a replaced book stays on the card until you clear the cache.

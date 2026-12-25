@@ -174,6 +174,12 @@ void RecentBooksStore::updatePath(const std::string& oldPath, const std::string&
   if (it == recentBooks.end()) {
     return;
   }
+  // A moved book can replace another recent book: one entry per path.
+  if (oldPath != newPath) {
+    std::erase_if(recentBooks, [&](const RecentBook& book) { return book.path == newPath; });
+    it = std::find_if(recentBooks.begin(), recentBooks.end(),
+                      [&](const RecentBook& book) { return book.path == oldPath; });
+  }
   it->path = newPath;
   if (!oldCachePath.empty() && !it->coverBmpPath.empty() && it->coverBmpPath.rfind(oldCachePath, 0) == 0) {
     it->coverBmpPath = newCachePath + it->coverBmpPath.substr(oldCachePath.size());
@@ -230,27 +236,11 @@ bool RecentBooksStore::saveBooksToPath(const std::vector<RecentBook>& books, con
     return false;
   }
 
-  const std::string backupPath = std::string(path) + ".bak";
-  if (!Storage.exists(path) && Storage.exists(backupPath.c_str()) && !Storage.rename(backupPath.c_str(), path)) {
-    LOG_ERR("RBS", "Failed to restore %s before replacing it", path);
-    Storage.remove(tmpPath.c_str());
-    return false;
-  }
-  Storage.remove(backupPath.c_str());
-  if (Storage.exists(path) && !Storage.rename(path, backupPath.c_str())) {
-    LOG_ERR("RBS", "Failed to back up %s before replacing it", path);
-    Storage.remove(tmpPath.c_str());
-    return false;
-  }
-  if (!Storage.rename(tmpPath.c_str(), path)) {
+  if (!Storage.replaceFile(tmpPath.c_str(), path)) {
     LOG_ERR("RBS", "Failed to replace %s", path);
-    if (Storage.exists(backupPath.c_str()) && !Storage.rename(backupPath.c_str(), path)) {
-      LOG_ERR("RBS", "Previous cache remains at %s", backupPath.c_str());
-    }
     Storage.remove(tmpPath.c_str());
     return false;
   }
-  Storage.remove(backupPath.c_str());
   return true;
 }
 

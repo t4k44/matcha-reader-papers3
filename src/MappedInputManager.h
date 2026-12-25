@@ -96,7 +96,8 @@ class MappedInputManager {
   bool wasLongPressed(Button button, unsigned long thresholdMs) const;
   bool consumeSuppressedRelease() const;
   bool isPressed(Button button) const;
-  bool hasTouch() const;
+  // cppcheck-suppress knownConditionTrueFalse ; constant only on boards without touch
+  bool hasTouch() const { return gpio.hasTouch(); }
   bool wasScreenTapped(int& x, int& y) const;
   // Immediate press edge for drag handles, without the row-selection dwell.
   bool wasScreenTouchPressed(int& x, int& y) const;
@@ -113,6 +114,14 @@ class MappedInputManager {
   // (which wasScreenTapped never reports). InputSnapshot builders forward it
   // off-target so FreeInkUI routing clears its pressed-element state.
   bool wasScreenTouchReleased() const;
+  // Ignores the rest of the current contact: its hold, tap, swipe and release.
+  void suppressTouchContact() const;
+#if FREEINK_CAP_TOUCH && FREEINK_CAP_FRONTLIGHT
+  // What activities see of a contact that a global gesture has taken over:
+  // one release frame with no tap, then nothing.
+  enum class TouchView : uint8_t { Live, Released, Hidden };
+  void setTouchView(TouchView view) const { touchView = view; }
+#endif
 
   // Combined touch interaction for a band of equal rows with caller-supplied
   // geometry — the shared hit-test for lists the theme helpers above do not
@@ -145,10 +154,10 @@ class MappedInputManager {
   // code cannot tell them from the side keys. prevPage picks the key the reader turns back with;
   // onRelease picks the edge.
   bool wasCoverPageKey(bool prevPage, bool onRelease) const;
-  // Bottom-edge up-swipe as the reader-menu gesture (SHOW_READER_MENU's Swipe
-  // Up option). Only meaningful on home-key boards, where Home lives on the
-  // key and the bottom edge is free; elsewhere the same swipe is the Home
-  // gesture and this returns false.
+  // Bottom-edge up-swipe as the reader-menu gesture (the menuSwipeUp setting).
+  // Only meaningful on home-key boards, where Home lives on the key and the
+  // bottom edge is free; elsewhere the same swipe is the Home gesture and this
+  // returns false.
   bool wasReaderMenuSwipeUp() const;
   // Top-edge down-swipe opens the control center on touch boards.
   // ActivityManager consumes it before activity input.
@@ -166,8 +175,9 @@ class MappedInputManager {
   // shared logical names (Up/Down and everything that resolves to them). Set from the main loop,
   // so leaving the reader restores ordinary list navigation on both side buttons.
   void setSideActionsActive(const bool active) const { sideActionsActive = active; }
-  // Power + Up carrying a reader action: sideActionFired(action) answers true until the main loop
-  // clears it after the next activity tick, which runs only once the combination is released.
+  // Power + Up or Power + Down carrying a reader action or Confirm: sideActionFired(action), or Confirm
+  // itself, answers true until the main loop clears it after the next activity tick, which runs only
+  // once the combination is released.
   void setComboAction(const uint8_t action) const { comboAction = action; }
   void clearComboAction() const { comboAction = static_cast<uint8_t>(SideButtonAction::None); }
   // See HalGPIO::anyButtonDownRaw() -- for cancelling long background work.
@@ -243,7 +253,11 @@ class MappedInputManager {
   mutable bool sideActionsActive = false;
   mutable uint8_t comboAction = static_cast<uint8_t>(SideButtonAction::None);
   bool sideRoleSuppressed(uint8_t physical) const;
+  bool wasConfirmAction() const;  // the Home key, a power click or a Power combination set to Confirm
   mutable RemoteButtonInput remoteInput;
+#if FREEINK_CAP_TOUCH && FREEINK_CAP_FRONTLIGHT
+  mutable TouchView touchView = TouchView::Live;
+#endif
   mutable HomeButtonInput homeButtonInput;
   mutable PowerButtonInput powerButtonInput;
   mutable PowerButtonClickInput powerButtonClickInput;

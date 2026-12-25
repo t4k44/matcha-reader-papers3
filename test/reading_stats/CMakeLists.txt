@@ -18,21 +18,26 @@ add_custom_command(
 
 add_executable(ReadingStatsTest
   ReadingStatsTest.cpp
-  stubs/StubDefs.cpp
+  PendingSessionsTest.cpp
   ${REPO_ROOT}/src/ReadingStatsStore.cpp
   ${REPO_ROOT}/src/BookStats.cpp
   ${REPO_ROOT}/src/BookStatsDownload.cpp
   ${REPO_ROOT}/src/BookActivity.cpp
+  ${REPO_ROOT}/src/stats/PendingSessions.cpp
+  ${REPO_ROOT}/lib/FsHelpers/StagedFile.cpp
   ${REPO_ROOT}/lib/FsHelpers/FsHelpers.cpp
   ${REPO_ROOT}/lib/Utf8/Utf8.cpp
   ${REPO_ROOT}/lib/I18n/I18n.cpp
   ${I18N_GEN_DIR}/I18nStrings.cpp
 )
 
-# The stubs directory comes first so <HalStorage.h> and <Logging.h> resolve to the host
-# stand-ins rather than the firmware headers.
+# The host stand-ins come first so <HalStorage.h> and <Logging.h> resolve to them rather than the
+# firmware headers.
 target_include_directories(ReadingStatsTest BEFORE PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/stubs
+  ${REPO_ROOT}/test/common/hal_storage
+  ${REPO_ROOT}/test/common/hal_memory
+  ${REPO_ROOT}/test/common/logging
   ${REPO_ROOT}/src
   ${I18N_GEN_DIR}
   ${REPO_ROOT}/lib/I18n
@@ -41,6 +46,7 @@ target_include_directories(ReadingStatsTest BEFORE PRIVATE
   # stripMatchaExtension: a .matcha volume keeps its folder's stats. WString.h comes from the
   # FsHelpers test's stubs.
   ${REPO_ROOT}/lib/FsHelpers
+  ${REPO_ROOT}/lib/TrustedTime
   ${REPO_ROOT}/lib/Utf8
   ${REPO_ROOT}/test/fs_helpers/stubs
 )

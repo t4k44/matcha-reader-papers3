@@ -5,10 +5,13 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-source = (ROOT / "src/activities/reader/EpubReaderActivity.cpp").read_text()
-fill = "const auto fillHighlight =" + source.split("const auto fillHighlight =", 1)[1].split("\n  uint16_t pageWordIndex", 1)[0]
-render = "auto renderGrayscalePass =" + source.split("auto renderGrayscalePass =", 1)[1].split("\n\n  if (pageHasImages) {", 1)[0]
-pair_condition = "grayPlanes && " + source.split("if (grayPlanes && ", 1)[1].split(") {", 1)[0]
+source = "\n".join(
+    path.read_text() for path in sorted((ROOT / "src/activities/reader").glob("EpubReaderActivity*.cpp"))
+)
+clippings = (ROOT / "src/activities/reader/ReaderClippings.cpp").read_text()
+fill = "const auto fillHighlight =" + clippings.split("const auto fillHighlight =", 1)[1].split("\n  uint16_t pageWordIndex", 1)[0]
+render = "{" + source.split("void EpubReaderActivity::drawHorizontalGrayPlane(", 1)[1].split("{", 1)[1].split("\n}\n", 1)[0] + "\n}"
+pair_condition = source.split("const bool onePass = ", 1)[1].split(";", 1)[0]
 harness = r"""
 #include <cassert>
 #include <memory>
@@ -28,6 +31,9 @@ struct GfxRenderer {
   }
   void fillRectDither(int, int, int, int, Color) { ++ditherRects; }
 };
+namespace EpubReaderUtils {
+void renderPage(GfxRenderer& renderer, auto& page, int fontId, int x, int y) { page.render(renderer, fontId, x, y); }
+}
 int main() {
   GfxRenderer renderer;
 """ + fill + r"""
@@ -45,12 +51,12 @@ int main() {
   int order = 0;
   struct Page {
     int& order;
-    void render(GfxRenderer&, int, int, int, bool) { assert(++order == 2); }
     void renderImages(GfxRenderer&, int, int, int) { assert(++order == 2); }
   };
-  auto page = std::make_unique<Page>(order);
-  bool grayPlanes = true;
-  bool pageHasImages = false;
+  Page page{order};
+  struct ReaderPageRender {
+    static void draw(GfxRenderer&, Page& page, int, int, int, bool) { assert(++page.order == 2); }
+  };
   [[maybe_unused]] bool drewClippingHighlights = true;
   auto usePairedPass = [&] { return """ + pair_condition + r"""; };
   BoardConfig::a4 = true;
@@ -60,24 +66,28 @@ int main() {
   BoardConfig::a4 = false;
   drewClippingHighlights = true;
   assert(usePairedPass());
-  pageHasImages = true;
-  assert(!usePairedPass());
-  pageHasImages = false;
-  grayPlanes = false;
-  assert(!usePairedPass());
-  const int fontId = 0, orientedMarginTop = 0, orientedMarginLeft = 0;
-  const bool absoluteImageGrayscale = false;
-  bool needsTextGrayscale = true;
+  struct {
+    Page& page;
+    int fontId = 0, marginTop = 0, marginLeft = 0;
+  } at{page};
+  bool absolute = false;
+  bool withText = true;
   auto useFurigana = [] { return false; };
   auto drawClippingHighlights = [&](Page&, int, int, int) { assert(++order == 1); };
   auto renderStatusBar = [&] { assert(++order == 3); };
-""" + render + r"""
+  auto drawHorizontalGrayPlane = [&] """ + render + r""";
   BoardConfig::a4 = true;
-  renderGrayscalePass();
+  drawHorizontalGrayPlane();
   assert(order == 3);
   order = 0;
-  needsTextGrayscale = false;
-  renderGrayscalePass();
+  withText = false;
+  drawHorizontalGrayPlane();
+  assert(order == 3);
+  // Absolute planes replace the whole page on other boards too.
+  BoardConfig::a4 = false;
+  absolute = true;
+  order = 0;
+  drawHorizontalGrayPlane();
   assert(order == 3);
 }
 """

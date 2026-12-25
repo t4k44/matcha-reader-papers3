@@ -7,9 +7,11 @@
 #include <iterator>
 #include <new>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "Epub/BookMetadataCache.h"
+#include "Epub/parsers/TocNavParser.h"
 #include "ZipFile.h"
 #include "test/ScopedTempDir.h"
 
@@ -262,4 +264,143 @@ TEST(BookMetadataCacheToc, TitleIsStoredWithoutSoftHyphens) {
   ASSERT_TRUE(cache.buildBookBin("book.epub", {}));
   ASSERT_TRUE(cache.load());
   EXPECT_EQ(cache.getTocEntry(0).title, "Cap\xC3\xADtulo 1 caf\xC3\xA9");
+}
+
+// A cached book with an empty table of contents has it read again: the parser that built the cache may have
+// missed it. A read that completes ends the question; a failed one leaves it open, for at most
+// BookMetadataCache::TOC_READ_TRIES failed tries; a cancelled one records nothing.
+namespace {
+bool needsReread(const std::string& dir) {
+  BookMetadataCache cache(dir);
+  return cache.load() && cache.tocNeedsReread();
+}
+void recordTocRead(const std::string& dir, const bool complete) {
+  BookMetadataCache cache(dir);
+  ASSERT_TRUE(cache.load());
+  cache.recordTocRead(complete);
+}
+}  // namespace
+
+TEST(BookMetadataCacheToc, CompletedReadWithoutTocEndsTheRereads) {
+  const ScopedTempDir tempDir;
+  const auto dir = tempDir.path().string();
+  buildBookWithToc(dir, 3, {});
+  EXPECT_TRUE(needsReread(dir));
+  recordTocRead(dir, true);
+  EXPECT_FALSE(needsReread(dir));
+  // Not loaded: nothing is known about the contents.
+  EXPECT_FALSE(BookMetadataCache(dir).tocNeedsReread());
+}
+
+TEST(BookMetadataCacheToc, FailedReadIsTriedAgainAndASuccessEndsIt) {
+  const ScopedTempDir tempDir;
+  const auto dir = tempDir.path().string();
+  buildBookWithToc(dir, 3, {});
+  recordTocRead(dir, false);
+  EXPECT_TRUE(needsReread(dir));
+  // The next try finds the contents: book.bin is built again with them.
+  buildBookWithToc(dir, 3, {0, 1});
+  EXPECT_FALSE(needsReread(dir));
+}
+
+TEST(BookMetadataCacheToc, FailedReadsStopAtTheLimit) {
+  const ScopedTempDir tempDir;
+  const auto dir = tempDir.path().string();
+  buildBookWithToc(dir, 3, {});
+  for (int i = 1; i < BookMetadataCache::TOC_READ_TRIES; i++) {
+    recordTocRead(dir, false);
+    EXPECT_TRUE(needsReread(dir)) << i;
+  }
+  recordTocRead(dir, false);
+  EXPECT_FALSE(needsReread(dir));
+  recordTocRead(dir, false);
+  EXPECT_FALSE(needsReread(dir));
+}
+
+TEST(BookMetadataCacheToc, MarkerContentsAreReadSafely) {
+  const ScopedTempDir tempDir;
+  const auto dir = tempDir.path().string();
+  buildBookWithToc(dir, 3, {});
+  const auto marker = tempDir.path() / "toc_read";
+  // Empty: no tries recorded.
+  std::ofstream(marker, std::ios::binary).close();
+  EXPECT_TRUE(needsReread(dir));
+  // Out of range: no more tries.
+  std::ofstream(marker, std::ios::binary) << static_cast<char>(200);
+  EXPECT_FALSE(needsReread(dir));
+  // A new book.bin counts again.
+  BookMetadataCache(dir).clearTocReads();
+  EXPECT_TRUE(needsReread(dir));
+}
+
+TEST(BookMetadataCacheToc, CancelledReadIsTriedAgain) {
+  const ScopedTempDir tempDir;
+  const auto dir = tempDir.path().string();
+  buildBookWithToc(dir, 3, {});
+  // A cancelled read records nothing (Epub::load()), so every later open tries again.
+  for (int i = 0; i < BookMetadataCache::TOC_READ_TRIES + 1; i++) EXPECT_TRUE(needsReread(dir)) << i;
+}
+
+// The render task and the main loop read entries at the same time, through one shared file.
+TEST(BookMetadataCacheEntries, TwoTasksReadSpineAndTocTogether) {
+  const ScopedTempDir tempDir;
+  const auto cacheDir = tempDir.path().string();
+  constexpr int spineCount = 64;
+  buildBook(cacheDir, spineCount);
+  BookMetadataCache cache(cacheDir);
+  ASSERT_TRUE(cache.load());
+  int wrongTitles = 0;
+  int wrongHrefs = 0;
+  std::thread tocReader([&] {
+    for (int round = 0; round < 200; round++) {
+      for (int i = 0; i < spineCount; i++) {
+        if (cache.getTocEntry(i).title != "Chapter " + std::to_string(i)) wrongTitles++;
+      }
+    }
+  });
+  for (int round = 0; round < 200; round++) {
+    for (int i = 0; i < spineCount; i++) {
+      if (cache.getSpineEntry(i).href != chapterHref(i)) wrongHrefs++;
+    }
+  }
+  tocReader.join();
+  EXPECT_EQ(wrongTitles, 0);
+  EXPECT_EQ(wrongHrefs, 0);
+}
+
+namespace {
+// Parses a nav document into a one-chapter book and returns its TOC titles and hrefs.
+std::vector<std::string> navToc(const std::string& nav) {
+  const ScopedTempDir tempDir;
+  zipEntrySizes.clear();
+  zipEntrySizes[chapterHref(0)] = 1000;
+  BookMetadataCache cache(tempDir.path().string());
+  EXPECT_TRUE(cache.beginWrite() && cache.beginContentOpfPass());
+  cache.createSpineEntry(chapterHref(0));
+  EXPECT_TRUE(cache.endContentOpfPass() && cache.beginTocPass());
+  const std::string base = "OEBPS/";
+  TocNavParser parser(base, nav.size(), &cache);
+  EXPECT_TRUE(parser.setup());
+  EXPECT_EQ(parser.write(reinterpret_cast<const uint8_t*>(nav.data()), nav.size()), nav.size());
+  EXPECT_TRUE(cache.endTocPass() && cache.endWrite());
+  EXPECT_TRUE(cache.buildBookBin("book.epub", {}));
+  EXPECT_TRUE(cache.load());
+  std::vector<std::string> out;
+  for (int i = 0; i < cache.getTocCount(); i++) {
+    const auto entry = cache.getTocEntry(i);
+    out.push_back(entry.title + "@" + entry.href + "#" + entry.anchor);
+  }
+  return out;
+}
+}  // namespace
+
+// Attribute names in a nav document are read in any case, as in chapters.
+TEST(TocNavParser, ReadsAttributeNamesInAnyCase) {
+  const std::string expected = "One@" + chapterHref(0) + "#a";
+  for (const char* nav : {"<nav epub:type=\"toc\"><ol><li><a href=\"Text/chapter0.xhtml#a\">One</a></li></ol></nav>",
+                          "<nav EPUB:TYPE=\"toc\"><ol><li><a HREF=\"Text/chapter0.xhtml#a\">One</a></li></ol></nav>",
+                          "<nav epub:Type=\"toc\"><ol><li><a Href=\"Text/chapter0.xhtml#a\">One</a></li></ol></nav>"}) {
+    const std::string doc = std::string("<html><body>") + nav + "</body></html>";
+    EXPECT_EQ(navToc(doc), std::vector<std::string>{expected}) << nav;
+  }
 }

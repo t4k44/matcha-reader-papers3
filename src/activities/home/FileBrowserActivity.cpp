@@ -3,6 +3,7 @@
 #include <FsHelpers.h>
 #include <GfxRenderer.h>
 #include <HalStorage.h>
+#include <HiddenItems.h>
 #include <I18n.h>
 #include <MangaPanel.h>  // manga::MangaBook::isMangaFolder
 #include <Memory.h>
@@ -24,6 +25,7 @@
 #include "fontIds.h"
 #include "util/BookCacheUtils.h"
 #include "util/BookmarkUtil.h"
+#include "util/FileChanges.h"
 #include "util/RenameWithState.h"
 
 namespace fui = freeink::ui;
@@ -94,8 +96,7 @@ void FileBrowserActivity::loadFiles() {
   for (auto file = root.openNextFile(); file; file = root.openNextFile()) {
     file.getName(fileNameBuffer.get(), NAME_BUFFER_SIZE);
     const bool isDirectory = file.isDirectory();
-    if ((!SETTINGS.showHiddenFiles && fileNameBuffer[0] == '.') ||
-        strcmp(fileNameBuffer.get(), "System Volume Information") == 0) {
+    if ((!SETTINGS.showHiddenFiles && fileNameBuffer[0] == '.') || FsHelpers::isHiddenItem(fileNameBuffer.get())) {
       continue;
     }
 
@@ -459,6 +460,7 @@ void FileBrowserActivity::deleteSelected() {
     }
 
     LOG_DBG("FileBrowser", "Attempting to delete: %s", fullPath.c_str());
+    sdFontSystem.noteFileChange(fullPath.c_str());  // a delete that fails can have removed some files
     if (!removeDirFile(fullPath)) {
       LOG_ERR("FileBrowser", "Failed to delete: %s", fullPath.c_str());
       return;
@@ -514,27 +516,41 @@ void FileBrowserActivity::startRename() {
   });
 }
 
+void FileBrowserActivity::showRenameFailed() {
+  {
+    RenderLock lock(*this);  // held while the message is up, so nothing draws over it
+    GUI.drawPopup(renderer, tr(STR_MINING_SAVE_FAILED));
+    delay(1200);
+  }
+  requestUpdate(true);
+}
+
 void FileBrowserActivity::renameSelectedFile(const std::string& oldPath, const std::string& oldEntry,
                                              const std::string& newStem, const std::string& extension) {
   const std::string newEntry = newStem + extension;
   if (newStem.empty() || newEntry.size() >= NAME_BUFFER_SIZE || !FsHelpers::isSafePathComponent(newEntry)) {
     LOG_ERR("FileBrowser", "Invalid rename target: %s", newEntry.c_str());
+    showRenameFailed();
     return;
   }
   if (newEntry == utf8ComposeNfc(oldEntry)) return;
 
   const std::string parentPath = FsHelpers::extractFolderPath(oldPath);
   const std::string newPath = (parentPath == "/" ? parentPath : parentPath + "/") + newEntry;
-  if (Storage.exists(newPath.c_str())) {
+  if (renamestate::isTaken(oldPath, newPath)) {
     LOG_ERR("FileBrowser", "Rename target already exists: %s", newPath.c_str());
+    showRenameFailed();
     return;
   }
 
   // One helper for both callers: the web file manager renames through the same code, so the
   // reading state cannot be preserved on one path and dropped on the other. It carries every
   // book under a folder, and puts everything back if any part fails.
-  if (!renamestate::renamePathWithState(oldPath, newPath, "FileBrowser")) return;
-  sleepImageChanged(newPath.c_str());
+  if (!renamestate::renamePathWithState(oldPath, newPath, "FileBrowser")) {
+    showRenameFailed();
+    return;
+  }
+  filechanges::moved(oldPath.c_str(), newPath.c_str());
   if (APP_STATE.openEpubPath == oldPath) {
     APP_STATE.openEpubPath = newPath;
     if (!APP_STATE.saveToFile()) LOG_ERR("FileBrowser", "Failed to save renamed open-book path");
@@ -650,12 +666,7 @@ void FileBrowserActivity::buildScreen(UiScreen& screen) {
   const auto& metrics = UITheme::getInstance().getMetrics();
   // Content below the GUI.drawHeader band, above the button hints -- or above the tab bar that
   // replaces them in the Cover Grid theme, so the last row clears it instead of hiding behind it.
-  screen.setContentMarginFromScreen(
-      fui::Insets{static_cast<int16_t>(metrics.topPadding + metrics.headerHeight), 0,
-                  static_cast<int16_t>(hasTabBar() ? HomeTabBar::bottomInset()
-                                                   : UITheme::getInstance().getMetrics().buttonHintsHeight),
-                  0});
-  screen.spacer(static_cast<int16_t>(UITheme::gapBelowHeader()));
+  screen.setContentMarginFromScreen(fullWidthContentMargin(hasTabBar() ? HomeTabBar::bottomInset() : -1));
 
   // Full path band at the bottom: separator on top, left-truncated so the
   // deepest directory stays visible.
@@ -695,7 +706,7 @@ void FileBrowserActivity::buildScreen(UiScreen& screen) {
     return;
   }
 
-  fui::ListProps props;
+  fui::ListProps props = makeListProps();
   props.rowProvider = &FileBrowserActivity::provideRow;
   props.rowProviderCtx = this;
   props.count = static_cast<uint16_t>(files.size());

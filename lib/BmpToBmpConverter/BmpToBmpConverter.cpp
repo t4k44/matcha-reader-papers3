@@ -12,51 +12,6 @@
 #include <algorithm>
 #include <cstring>
 
-namespace {
-
-void write16(Print& out, const uint16_t v) {
-  out.write(static_cast<uint8_t>(v & 0xFF));
-  out.write(static_cast<uint8_t>(v >> 8));
-}
-
-void write32(Print& out, const uint32_t v) {
-  out.write(static_cast<uint8_t>(v & 0xFF));
-  out.write(static_cast<uint8_t>((v >> 8) & 0xFF));
-  out.write(static_cast<uint8_t>((v >> 16) & 0xFF));
-  out.write(static_cast<uint8_t>((v >> 24) & 0xFF));
-}
-
-// `topDown` follows the SOURCE's row order: rows are emitted in the order they are read, so
-// letting the header describe that order is what avoids buffering the whole image just to flip
-// it (a 266x400 thumb would be ~14KB of it).
-void writeBmpHeader1bit(Print& out, const int width, const int height, const bool topDown) {
-  const int bytesPerRow = (width + 31) / 32 * 4;
-  const int imageSize = bytesPerRow * height;
-
-  out.write('B');
-  out.write('M');
-  write32(out, 62 + imageSize);
-  write32(out, THUMB_BMP_FORMAT);  // bfReserved1, bfReserved2 = 0
-  write32(out, 62);                // 14 (file header) + 40 (DIB header) + 8 (palette)
-
-  write32(out, 40);
-  write32(out, static_cast<uint32_t>(width));
-  write32(out, static_cast<uint32_t>(topDown ? -height : height));
-  write16(out, 1);
-  write16(out, 1);  // 1 bit per pixel
-  write32(out, 0);  // BI_RGB
-  write32(out, static_cast<uint32_t>(imageSize));
-  write32(out, 2835);
-  write32(out, 2835);
-  write32(out, 2);
-  write32(out, 2);
-
-  const uint8_t palette[8] = {0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0x00};  // BGRA: 0 black, 1 white
-  for (const uint8_t b : palette) out.write(b);
-}
-
-}  // namespace
-
 bool BmpToBmpConverter::bmpFileTo1BitBmpStreamWithSize(HalFile& srcFile, Print& bmpOut, const int targetWidth,
                                                        const int targetHeight, BmpConvertCancelFn shouldCancel,
                                                        void* cancelCtx) {
@@ -104,7 +59,12 @@ bool BmpToBmpConverter::bmpFileTo1BitBmpStreamWithSize(HalFile& srcFile, Print& 
   }
 
   const bool topDown = src.isTopDown();
-  writeBmpHeader1bit(bmpOut, targetWidth, targetHeight, topDown);
+  // Rows are written in the order they are read, so the image never has to be buffered to flip it.
+  const BmpRowOrder rowOrder = topDown ? BmpRowOrder::TopDown : BmpRowOrder::BottomUp;
+  if (!writeBmpHeader(bmpOut, targetWidth, targetHeight, 1, rowOrder, THUMB_BMP_FORMAT)) {
+    LOG_ERR("BMP", "Failed to write thumbnail header");
+    return false;
+  }
 
   int rowsWritten = 0;
   int accumulatedFor = -1;  // destination row the accumulators currently hold
@@ -118,8 +78,12 @@ bool BmpToBmpConverter::bmpFileTo1BitBmpStreamWithSize(HalFile& srcFile, Print& 
       }
     }
     dither.nextRow();
-    bmpOut.write(outRow.get(), static_cast<size_t>(outRowBytes));
+    if (bmpOut.write(outRow.get(), static_cast<size_t>(outRowBytes)) != static_cast<size_t>(outRowBytes)) {
+      LOG_ERR("BMP", "Failed to write thumbnail row %d", rowsWritten);
+      return false;
+    }
     rowsWritten++;
+    return true;
   };
 
   for (int i = 0; i < srcH; i++) {
@@ -138,7 +102,7 @@ bool BmpToBmpConverter::bmpFileTo1BitBmpStreamWithSize(HalFile& srcFile, Print& 
     if (dstY >= targetHeight) continue;
 
     if (dstY != accumulatedFor) {
-      if (accumulatedFor >= 0) emitRow();
+      if (accumulatedFor >= 0 && !emitRow()) return false;
       memset(sum.get(), 0, static_cast<size_t>(targetWidth) * sizeof(uint32_t));
       memset(count.get(), 0, static_cast<size_t>(targetWidth) * sizeof(uint32_t));
       accumulatedFor = dstY;
@@ -154,7 +118,7 @@ bool BmpToBmpConverter::bmpFileTo1BitBmpStreamWithSize(HalFile& srcFile, Print& 
       count[dx]++;
     }
   }
-  if (accumulatedFor >= 0) emitRow();
+  if (accumulatedFor >= 0 && !emitRow()) return false;
 
   // A short image would leave the tail of the declared pixel array unwritten -- the same
   // half-drawn thumbnail the JPEG path guards against, so refuse it rather than cache it.
@@ -166,32 +130,6 @@ bool BmpToBmpConverter::bmpFileTo1BitBmpStreamWithSize(HalFile& srcFile, Print& 
 }
 
 namespace {
-
-bool writeLE(Print& out, const uint32_t value, const int bytes) {
-  for (int i = 0; i < bytes; ++i) {
-    if (out.write(static_cast<uint8_t>(value >> (8 * i))) != 1) return false;
-  }
-  return true;
-}
-
-bool writeBmpHeader(Print& out, const int width, const int height, const bool topDown, const int bits,
-                    const uint32_t rowBytes) {
-  const uint32_t colors = 1u << bits;
-  const uint32_t headerSize = 54 + colors * 4;
-  const uint32_t imageSize = rowBytes * height;
-  if (out.write('B') != 1 || out.write('M') != 1 || !writeLE(out, headerSize + imageSize, 4) || !writeLE(out, 0, 4) ||
-      !writeLE(out, headerSize, 4) || !writeLE(out, 40, 4) || !writeLE(out, width, 4) ||
-      !writeLE(out, static_cast<uint32_t>(topDown ? -height : height), 4) || !writeLE(out, 1, 2) ||
-      !writeLE(out, bits, 2) || !writeLE(out, 0, 4) || !writeLE(out, imageSize, 4) || !writeLE(out, 2835, 4) ||
-      !writeLE(out, 2835, 4) || !writeLE(out, colors, 4) || !writeLE(out, colors, 4)) {
-    return false;
-  }
-  for (uint32_t i = 0; i < colors; ++i) {
-    const uint32_t gray = i * 255 / (colors - 1);
-    if (!writeLE(out, gray | gray << 8 | gray << 16, 4)) return false;
-  }
-  return true;
-}
 
 // Source position of output index i in 8.8 fixed point, pixel centers aligned.
 int upscaleSource(const int i, const int dst, const int src) {
@@ -253,7 +191,9 @@ bool BmpToBmpConverter::bmpFileToBmpStream(HalFile& bmpFile, Print& bmpOut, cons
 
   // Emit rows in source file order so SD reads stay sequential.
   const bool topDown = src.isTopDown();
-  if (!writeBmpHeader(bmpOut, dstW, dstH, topDown, bits, outRowBytes)) {
+  // Rows are written in the order they are read, so the image never has to be buffered to flip it.
+  const BmpRowOrder rowOrder = topDown ? BmpRowOrder::TopDown : BmpRowOrder::BottomUp;
+  if (!writeBmpHeader(bmpOut, dstW, dstH, bits, rowOrder)) {
     LOG_ERR("BMP", "Failed to write BMP header");
     return false;
   }

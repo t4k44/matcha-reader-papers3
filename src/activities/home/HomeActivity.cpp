@@ -142,7 +142,7 @@ void HomeActivity::fillCoverGridFromLibrary() {
 
 void HomeActivity::resolveGridCoverPaths() {
   for (auto& book : recentBooks) {
-    if (!book.coverBmpPath.empty()) continue;
+    if (!book.coverBmpPath.empty() || CoverWorker::knownCoverless(book.path)) continue;
     // Constructors only derive cache paths; no metadata parsing or image generation.
     // Keep these large objects off the task stack and release each before the next book.
     if (FsHelpers::hasReflowableBookExtension(book.path)) {
@@ -198,7 +198,7 @@ void HomeActivity::postNextCoverJob(const int coverHeight) {
     const bool coverMissing =
         !coverIsThumb || !FsHelpers::hasCurrentThumbBmp(
                              "HOME", UITheme::getCoverThumbPath(book.coverBmpPath, coverHeight), THUMB_BMP_FORMAT);
-    if (!coverMissing || CoverWorker::failedThisSession(book.path)) {
+    if (!coverMissing || CoverWorker::failedThisSession(book.path) || CoverWorker::knownCoverless(book.path)) {
       coverScanIndex_++;
       continue;
     }
@@ -238,7 +238,7 @@ void HomeActivity::applyCoverResult() {
   const std::string coverPath = result->book.coverBmpPath;
   const bool hasThumb = result->hasGridThumb;
   const bool knownAbsent = result->coverKnownAbsent;
-  // A cancelled job leaves the cursor where it is and is retried on the next tick; only a job
+  // A cancelled job leaves the cursor where it is and is retried once no button is down; only a job
   // that ran its course advances the scan.
   const bool completed = result->completed;
   coverWorker_.consumeResult();
@@ -253,8 +253,9 @@ void HomeActivity::applyCoverResult() {
       live->coverBmpPath = coverPath;
       RECENT_BOOKS.updateBook(path, live->title, live->author, coverPath);
     } else if (knownAbsent) {
-      // Genuinely no cover in the book: a permanent fact, worth recording so later visits stop
-      // re-parsing it.
+      // Genuinely no cover in the book: draw the placeholder instead of looking for a thumbnail.
+      // An empty path also means "not made yet", so knownCoverless() is what stops later visits
+      // from parsing the book again.
       RECENT_BOOKS.updateBook(path, live->title, live->author, "");
       live->coverBmpPath.clear();
     } else {
@@ -262,7 +263,6 @@ void HomeActivity::applyCoverResult() {
       // would turn one low-heap moment into a permanent verdict: the entry loses its path, the
       // "is it missing?" test above skips it from then on, and the cover never comes back.
       LOG_ERR("HOME", "Cover thumb failed for %s; keeping path to retry", path.c_str());
-      if (completed) CoverWorker::noteRetryableFailure(path);
     }
   }
   if (completed) coverScanIndex_++;
@@ -391,9 +391,10 @@ void HomeActivity::armScrub() {
 }
 
 void HomeActivity::loop() {
-  // A real key press must not wait for a conversion; the abandoned job is retried on a later tick
-  // and the heights already written to disk are kept.
-  if (mappedInput.anyButtonDownRaw()) coverWorker_.requestCancel();
+  // A real key press must not wait for a conversion; the abandoned job is retried once the key is
+  // up and the heights already written to disk are kept.
+  const bool buttonDown = mappedInput.anyButtonDownRaw();
+  if (buttonDown) coverWorker_.requestCancel();
   // Any press or touch drops the owed clean pass: buttons, remote and injected presses alike, and
   // a tap on touch boards. Edges from this frame's update(), so nothing is polled here.
   if (mappedInput.wasAnyPressed() || mappedInput.wasTouchActivity()) {
@@ -407,8 +408,9 @@ void HomeActivity::loop() {
   if (mappedInput.wasPressed(MappedInputManager::Button::Back)) backPressSeen = true;
   applyCoverResult();
   // Only once a card has measured the slot it draws into: a job at any other height writes a
-  // thumb no card ever asks for, and every slot keeps drawing the placeholder.
-  if (!recentsLoaded) postNextCoverJob(coverTargetHeight());
+  // thumb no card ever asks for, and every slot keeps drawing the placeholder. Not while a button
+  // is down: the next tick would cancel the job again.
+  if (!recentsLoaded && !buttonDown) postNextCoverJob(coverTargetHeight());
 
   // The long-press menu is a modal over the grid: while it is up it takes every input.
   if (optionPopup.handleInput(mappedInput, [this] { requestUpdate(); })) return;

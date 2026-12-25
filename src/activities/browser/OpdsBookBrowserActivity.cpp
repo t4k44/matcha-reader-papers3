@@ -1,6 +1,7 @@
 #include "OpdsBookBrowserActivity.h"
 
 #include <Arduino.h>
+#include <CardFiles.h>
 #include <FontCacheManager.h>
 #include <FreeInkUIIcon.h>
 #include <GfxRenderer.h>
@@ -277,12 +278,11 @@ void OpdsBookBrowserActivity::buildBrowsingScreen(UiScreen& screen) {
 
   // rowItems is built whenever entries changes (see rebuildRowItems(), called
   // from fetchFeed()/releaseEntries()) and reused here on every repaint.
-  fui::ListProps props;
+  fui::ListProps props = makeListProps();
   props.items = rowItems.data();
   props.count = static_cast<uint16_t>(rowItems.size());
   props.action = ACTION_ROW;
-  props.inputMask = fui::InputTouch;  // physical buttons stay in loop()
-  props.valueInset = 8;               // air between the nav chevron and the row edge
+  props.valueInset = 8;  // air between the nav chevron and the row edge
   syncListViewport(screen, props);
   screen.list(props);
 }
@@ -681,7 +681,7 @@ void OpdsBookBrowserActivity::downloadBook(const OpdsEntry& book) {
         HttpDownloader::lastAnswerRedirected() ||
         freeink::fetchOrigin(downloadUrl) !=
             freeink::fetchOrigin(server.url.empty() ? std::string() : UrlUtils::ensureProtocol(server.url)) ||
-        cancelDownload)
+        transfer.cancelled)
       break;
     std::string title;
     {
@@ -694,7 +694,7 @@ void OpdsBookBrowserActivity::downloadBook(const OpdsEntry& book) {
       statusMessage = std::move(title);
     }
     if (opdsClient.tokensDirty()) persistTokens();
-    if (cancelDownload) {
+    if (transfer.cancelled) {
       result = HttpDownloader::ABORTED;
       break;
     }
@@ -704,7 +704,7 @@ void OpdsBookBrowserActivity::downloadBook(const OpdsEntry& book) {
   if (result == HttpDownloader::OK && serverFilename) {
     const std::string name = opdsServerFilename(HttpDownloader::lastContentDisposition(), downloadUrl);
     if (!name.empty()) filename.replace(filename.rfind('/') + 1, std::string::npos, name);
-    if (!Storage.replaceFile(downloadPath.c_str(), filename.c_str())) {
+    if (!cardfiles::replaceFile(downloadPath, filename)) {
       LOG_ERR("OPDS", "Failed to move download to %s", filename.c_str());
       Storage.remove(downloadPath.c_str());
       result = HttpDownloader::FILE_ERROR;

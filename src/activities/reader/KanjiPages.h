@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Arduino.h>
+#include <DefinitionParts.h>
 #include <DictIndex.h>
 #include <HalMemory.h>
 #include <Logging.h>
@@ -9,6 +10,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <numeric>
 #include <string>
 
 // The kanji dictionary's pages for a looked-up word: one per Han character that has an entry, after
@@ -17,7 +19,8 @@ namespace kanjipages {
 
 constexpr int kMaxPages = 4;
 // Opens a kanji page inside a merged definition, as "— Grammar: " opens the grammar page.
-constexpr char kMarker[] = "\xe2\x80\x94 Kanji: ";
+constexpr char kMarker[] = DEFINITION_KANJI_HEADING;
+constexpr char kSeparator[] = "\n\n" DEFINITION_KANJI_HEADING;  // kMarker after a blank line
 constexpr char kMarkerEnd[] = " \xe2\x80\x94";
 // Headroom kept free beside a kept page, as for the grammar merge.
 constexpr size_t kHeapHeadroom = 8 * 1024;
@@ -62,10 +65,10 @@ inline void appendTo(const std::string& headword, std::string& definition) {
   std::array<Page, kMaxPages> pages;
   const int count = collect(headword, pages);
   if (count == 0) return;
-  size_t added = 0;
-  for (int i = 0; i < count; i++) {
-    added += 2 + sizeof(kMarker) + sizeof(kMarkerEnd) + 5 + pages[i].definition.size();
-  }
+  const size_t added =
+      std::accumulate(pages.begin(), pages.begin() + count, size_t{0}, [](const size_t sum, const Page& page) {
+        return sum + 2 + sizeof(kMarker) + sizeof(kMarkerEnd) + 5 + page.definition.size();
+      });
   // One reserve for every page: appending page by page would copy the whole definition each time.
   if (HalMemory::largestBlockFor(definition.size() + added) < definition.size() + added + kHeapHeadroom) {
     LOG_ERR("KANJI", "Skipping kanji pages, heap too low (maxAlloc=%u)", ESP.getMaxAllocHeap());

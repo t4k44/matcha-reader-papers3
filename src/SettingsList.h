@@ -22,7 +22,7 @@
 #include "ReaderFontSizes.h"
 #include "ReaderLineSpacing.h"
 #include "SdCardFontSystem.h"
-#include "activities/settings/SettingInfo.h"
+#include "SettingInfo.h"
 #include "components/UITheme.h"
 #include "util/DictionaryInstaller.h"
 #include "util/DictionaryRegistry.h"
@@ -67,6 +67,13 @@ inline SettingInfo buildFontFamilySetting(const SdCardFontRegistry* registry) {
     allStringValues.insert(allStringValues.end(), enumStringValues.begin(), enumStringValues.end());
   }
 
+  // Book Font goes last, so the families keep their indices.
+  const uint8_t bookFontIndex = static_cast<uint8_t>(CrossPointSettings::BUILTIN_FONT_COUNT + sdFontCount);
+  if (CrossPointSettings::bookFontAvailable()) {
+    enumValues.push_back(StrId::STR_BOOK_FONT);
+    if (!allStringValues.empty()) allStringValues.push_back(I18N.get(StrId::STR_BOOK_FONT));
+  }
+
   SettingInfo s;
   s.nameId = StrId::STR_FONT_FAMILY;
   s.type = SettingType::ENUM;
@@ -76,7 +83,8 @@ inline SettingInfo buildFontFamilySetting(const SdCardFontRegistry* registry) {
   s.category = StrId::STR_CAT_READER;
   s.inTextSettings = true;  // matches the static font-family entry it replaces
 
-  s.valueGetter = [sdFamilyNames]() -> uint8_t {
+  s.valueGetter = [sdFamilyNames, bookFontIndex]() -> uint8_t {
+    if (SETTINGS.bookFontSelected()) return bookFontIndex;
     // If an SD card font is selected, find its index
     if (SETTINGS.sdFontFamilyName[0] != '\0') {
       for (int i = 0; i < static_cast<int>(sdFamilyNames.size()); i++) {
@@ -89,7 +97,12 @@ inline SettingInfo buildFontFamilySetting(const SdCardFontRegistry* registry) {
     return SETTINGS.fontFamily < CrossPointSettings::BUILTIN_FONT_COUNT ? SETTINGS.fontFamily : 0;
   };
 
-  s.valueSetter = [sdFamilyNames](uint8_t v) {
+  s.valueSetter = [sdFamilyNames, bookFontIndex](uint8_t v) {
+    if (CrossPointSettings::bookFontAvailable()) {
+      if (v > bookFontIndex) return true;
+      SETTINGS.publisherFonts = v == bookFontIndex ? 1 : 0;
+      if (v == bookFontIndex) return true;
+    }
     if (v < CrossPointSettings::BUILTIN_FONT_COUNT) {
       SETTINGS.fontFamily = v;
       SETTINGS.sdFontFamilyName[0] = '\0';
@@ -100,6 +113,7 @@ inline SettingInfo buildFontFamilySetting(const SdCardFontRegistry* registry) {
         SETTINGS.sdFontFamilyName[sizeof(SETTINGS.sdFontFamilyName) - 1] = '\0';
       }
     }
+    return true;
   };
 
   return s;
@@ -145,6 +159,7 @@ inline SettingInfo buildFontSizeSetting(const SdCardFontRegistry* registry) {
 
   s.valueSetter = [sizes](uint8_t v) {
     if (v < sizes.size()) SETTINGS.fontPointSize = sizes[v];
+    return true;
   };
 
   return s;
@@ -199,10 +214,11 @@ inline SettingInfo buildDictionarySetting(const std::vector<DictionaryEntry>& di
     s.valueSetter = [folderNames](uint8_t v) {
       if (v == 0 || v > folderNames.size()) {
         SETTINGS.dictionaryName[0] = '\0';
-        return;
+        return true;
       }
       strncpy(SETTINGS.dictionaryName, folderNames[v - 1].c_str(), sizeof(SETTINGS.dictionaryName) - 1);
       SETTINGS.dictionaryName[sizeof(SETTINGS.dictionaryName) - 1] = '\0';
+      return true;
     };
   }
 
@@ -288,13 +304,6 @@ inline SettingInfo buildVocabularyHistorySetting() {
 }
 
 // Long-press menu choices as stored LONG_PRESS_MENU_FUNCTION values, in menu order: Off first.
-// Swipe Up only where the Home key leaves the bottom edge free; elsewhere that swipe is Home.
-inline std::vector<uint8_t> showReaderMenuOrder() {
-  std::vector<uint8_t> order = {CrossPointSettings::READER_MENU_OFF, CrossPointSettings::READER_MENU_TAP};
-  if (BoardConfig::hasHomeKey()) order.push_back(CrossPointSettings::READER_MENU_SWIPE_UP);
-  return order;
-}
-
 // Reader Menu only on boards with a Home key, which have no other way to it from the long press.
 inline std::vector<uint8_t> longPressMenuOrder() {
   std::vector<uint8_t> order = {CrossPointSettings::LP_MENU_DISABLED, CrossPointSettings::LP_MENU_KOSYNC,
@@ -328,20 +337,30 @@ inline void setLongPressMenuFromDisplayValue(const uint8_t displayValue) {
 }
 
 inline SettingInfo buildLongPressMenuSetting() {
-  return SettingInfo::DynamicEnum(StrId::STR_LONG_PRESS_MENU, buildLongPressMenuValues(), longPressMenuDisplayValue,
-                                  setLongPressMenuFromDisplayValue, "longPressMenuFunction", StrId::STR_CAT_SHORTCUTS);
+  return SettingInfo::DynamicEnum(
+      StrId::STR_LONG_PRESS_MENU, buildLongPressMenuValues(), longPressMenuDisplayValue,
+      [](const uint8_t v) {
+        setLongPressMenuFromDisplayValue(v);
+        return true;
+      },
+      "longPressMenuFunction", StrId::STR_CAT_SHORTCUTS);
 }
 
-// Side-button and Power + Up actions, indexed by stored SIDE_BUTTON_ACTION value.
+// Side-button and Power + Up/Down actions, indexed by stored SIDE_BUTTON_ACTION value.
 inline std::vector<StrId> sideButtonActionLabels() {
-  return {StrId::STR_DEFAULT_VALUE,    StrId::STR_SLEEP,         StrId::STR_PREVIOUS_PAGE,
-          StrId::STR_NEXT_PAGE_OPT,    StrId::STR_FORCE_REFRESH, StrId::STR_FOOTNOTES,
-          StrId::STR_WORD_LOOKUP,      StrId::STR_STATE_OFF,     StrId::STR_SAVE_CLIPPING,
-          StrId::STR_SYNC_STATS_CLOCK, StrId::STR_CLOCK_SYNC};
+  static constexpr StrId LABELS[] = {StrId::STR_DEFAULT_VALUE, StrId::STR_SLEEP,
+                                     StrId::STR_PREVIOUS_PAGE, StrId::STR_NEXT_PAGE_OPT,
+                                     StrId::STR_FORCE_REFRESH, StrId::STR_FOOTNOTES,
+                                     StrId::STR_WORD_LOOKUP,   StrId::STR_STATE_OFF,
+                                     StrId::STR_SAVE_CLIPPING, StrId::STR_SYNC_STATS_CLOCK,
+                                     StrId::STR_CLOCK_SYNC,    StrId::STR_EOB_HOME,
+                                     StrId::STR_CONFIRM,       StrId::STR_SCREENSHOT_BUTTON};
+  static_assert(std::size(LABELS) == CrossPointSettings::SIDE_BUTTON_ACTION_COUNT);
+  return {std::begin(LABELS), std::end(LABELS)};
 }
 
 // Default first where offered, then Off. Default (the side buttons' page turn) is not a role
-// Power + Up can have.
+// Power + Up/Down can have.
 inline std::vector<uint8_t> sideButtonOrder(const bool powerUp) {
   std::vector<uint8_t> order;
   if (!powerUp) order.push_back(CrossPointSettings::SIDE_BTN_DEFAULT);
@@ -350,7 +369,15 @@ inline std::vector<uint8_t> sideButtonOrder(const bool powerUp) {
                              CrossPointSettings::SIDE_BTN_SLEEP, CrossPointSettings::SIDE_BTN_REFRESH,
                              CrossPointSettings::SIDE_BTN_FOOTNOTES, CrossPointSettings::SIDE_BTN_WORD_LOOKUP,
                              CrossPointSettings::SIDE_BTN_CREATE_CLIPPING,
-                             CrossPointSettings::SIDE_BTN_SYNC_STATS_CLOCK, CrossPointSettings::SIDE_BTN_SYNC_CLOCK});
+                             CrossPointSettings::SIDE_BTN_SYNC_STATS_CLOCK, CrossPointSettings::SIDE_BTN_SYNC_CLOCK,
+                             CrossPointSettings::SIDE_BTN_HOME, CrossPointSettings::SIDE_BTN_CONFIRM});
+  return order;
+}
+
+// Power + Down can also keep the built-in screenshot action.
+inline std::vector<uint8_t> powerDownButtonOrder() {
+  auto order = sideButtonOrder(/*powerUp=*/true);
+  order.insert(order.begin(), CrossPointSettings::SIDE_BTN_SCREENSHOT);
   return order;
 }
 
@@ -359,10 +386,10 @@ inline std::vector<uint8_t> sideButtonOrder(const bool powerUp) {
 // without a Home key, which have no other button for them.
 inline std::vector<uint8_t> shortPowerButtonOrder() {
   std::vector<uint8_t> order = {
-      CrossPointSettings::IGNORE,        CrossPointSettings::PWR_PREV_PAGE,   CrossPointSettings::PAGE_TURN,
-      CrossPointSettings::SLEEP,         CrossPointSettings::FORCE_REFRESH,   CrossPointSettings::FOOTNOTES,
-      CrossPointSettings::WORD_LOOKUP,   CrossPointSettings::CREATE_CLIPPING, CrossPointSettings::PWR_SYNC_STATS_CLOCK,
-      CrossPointSettings::PWR_SYNC_CLOCK};
+      CrossPointSettings::IGNORE,         CrossPointSettings::PWR_PREV_PAGE,   CrossPointSettings::PAGE_TURN,
+      CrossPointSettings::SLEEP,          CrossPointSettings::FORCE_REFRESH,   CrossPointSettings::FOOTNOTES,
+      CrossPointSettings::WORD_LOOKUP,    CrossPointSettings::CREATE_CLIPPING, CrossPointSettings::PWR_SYNC_STATS_CLOCK,
+      CrossPointSettings::PWR_SYNC_CLOCK, CrossPointSettings::PWR_HOME};
   if (BoardConfig::hasTouch()) order.push_back(CrossPointSettings::PWR_CONFIRM);
   // The EEGO A4 offers them on the power button as well.
   if (BoardConfig::hasTouch() && (!BoardConfig::hasHomeKey() || BoardConfig::isEegoA4())) {
@@ -374,10 +401,13 @@ inline std::vector<uint8_t> shortPowerButtonOrder() {
 
 // Short power click labels, indexed by stored SHORT_PWRBTN value.
 inline std::vector<StrId> shortPowerButtonLabels() {
-  return {StrId::STR_STATE_OFF,        StrId::STR_SLEEP,           StrId::STR_NEXT_PAGE_OPT, StrId::STR_FORCE_REFRESH,
-          StrId::STR_FOOTNOTES,        StrId::STR_WORD_LOOKUP,     StrId::STR_CONFIRM,       StrId::STR_PREVIOUS_PAGE,
-          StrId::STR_SAVE_CLIPPING,    StrId::STR_BOOKMARK_OPTION, StrId::STR_KOSYNC,        StrId::STR_READER_MENU,
-          StrId::STR_SYNC_STATS_CLOCK, StrId::STR_CLOCK_SYNC,      StrId::STR_FRONTLIGHT};
+  static constexpr StrId LABELS[] = {
+      StrId::STR_STATE_OFF,        StrId::STR_SLEEP,           StrId::STR_NEXT_PAGE_OPT, StrId::STR_FORCE_REFRESH,
+      StrId::STR_FOOTNOTES,        StrId::STR_WORD_LOOKUP,     StrId::STR_CONFIRM,       StrId::STR_PREVIOUS_PAGE,
+      StrId::STR_SAVE_CLIPPING,    StrId::STR_BOOKMARK_OPTION, StrId::STR_KOSYNC,        StrId::STR_READER_MENU,
+      StrId::STR_SYNC_STATS_CLOCK, StrId::STR_CLOCK_SYNC,      StrId::STR_FRONTLIGHT,    StrId::STR_EOB_HOME};
+  static_assert(std::size(LABELS) == CrossPointSettings::SHORT_PWRBTN_COUNT);
+  return {std::begin(LABELS), std::end(LABELS)};
 }
 
 // Power double click (hasPowerDoubleClick()): the short-click actions plus Frontlight where there is one.
@@ -441,15 +471,14 @@ inline bool isHiddenOnDevice(const SettingInfo& s) {
   switch (s.nameId) {
     // The reader menu style stays available on button boards (the toolbar
     // chrome is button-navigable); only the touch controls are hidden.
-    case StrId::STR_NEXT_PAGE_GESTURE:
-    case StrId::STR_PREV_PAGE_GESTURE:
+    case StrId::STR_SWIPE_NEXT_PAGE:
+    case StrId::STR_SWIPE_PREV_PAGE:
       return !BoardConfig::hasTouch();
     case StrId::STR_TOUCH_READER_CONTROLS:
       return !BoardConfig::hasTouch() || slideSwitchOwns(CrossPointSettings::SLIDE_SWITCH_TOUCH_CONTROLS);
-    // Off leaves the menu to the top-edge swipe and the buttons; Swipe Up is
-    // offered only where the bottom edge is free (showReaderMenuOrder()).
-    case StrId::STR_SHOW_READER_MENU:
-      return !BoardConfig::hasTouch();
+    // Only where the Home key leaves the bottom edge free; elsewhere that swipe is Home.
+    case StrId::STR_SWIPE_UP_READER_MENU:
+      return !BoardConfig::hasHomeKey();
     case StrId::STR_FRONT_BTN_FOLLOW_ORIENTATION:
     case StrId::STR_SUNLIGHT_FADING_FIX:
     case StrId::STR_BACK_SHORT_TO_FILE_BROWSER:
@@ -461,6 +490,7 @@ inline bool isHiddenOnDevice(const SettingInfo& s) {
       return !Frontlight.present() || slideSwitchOwnsLight();
     case StrId::STR_BRIGHTNESS:
     case StrId::STR_FRONTLIGHT:
+    case StrId::STR_EDGE_LIGHT_SWIPES:
       return !Frontlight.present();
     case StrId::STR_WARMTH:
       return !Frontlight.present() || !Frontlight.hasColorTemperature();
@@ -490,7 +520,8 @@ inline bool isHiddenOnDevice(const SettingInfo& s) {
 // Replaces the font family and size entries with options built from the fonts
 // present; other entries are left unchanged.
 inline void buildFontOptions(SettingInfo& s, const SdCardFontRegistry* registry) {
-  if (s.nameId == StrId::STR_FONT_FAMILY && registry && registry->getFamilyCount() > 0) {
+  const bool hasFamilies = registry && registry->getFamilyCount() > 0;
+  if (s.nameId == StrId::STR_FONT_FAMILY && (hasFamilies || CrossPointSettings::bookFontAvailable())) {
     s = buildFontFamilySetting(registry);
   } else if (s.nameId == StrId::STR_FONT_SIZE) {
     // Unconditional: even with no SD fonts installed the sizes come from the

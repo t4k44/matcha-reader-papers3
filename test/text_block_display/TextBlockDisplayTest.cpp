@@ -2,7 +2,9 @@
 #include <gtest/gtest.h>
 
 #include <cstdio>
+#include <filesystem>
 #include <memory>
+#include <new>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -30,7 +32,15 @@ std::unique_ptr<TextBlock> roundTrip(const TextBlock& block, const char* name) {
 // A shaped word as the renderer stores it: arbitrary bytes that are not the logical text.
 const std::string kShaped = "\xF3\xBE\x80\x80\xF3\xB0\x80\x96";
 
+// Makes the nothrow array allocations fail, as on a full heap.
+bool refuseArrays = false;
+
 }  // namespace
+
+void* operator new[](const std::size_t size, const std::nothrow_t&) noexcept {
+  return refuseArrays ? nullptr : ::operator new(size, std::nothrow);
+}
+void operator delete[](void* const block) noexcept { ::operator delete(block); }
 
 TEST(TextBlockDisplay, KeepsLogicalAndDisplayTextApart) {
   const std::vector<std::string> words = {"hello", "\xE0\xA6\x95\xE0\xA6\xBF", "world"};  // hello কি world
@@ -64,6 +74,37 @@ TEST(TextBlockDisplay, LinesWithoutComplexScriptStoreNoDisplayRegion) {
   EXPECT_EQ(restored->displayForm(1), nullptr);
 }
 
+TEST(TextBlockDisplay, ADropCapComesBackWithItsWord) {
+  for (const bool opensWord : {true, false}) {
+    TextBlock block({"he", "cat"}, {40, 80}, {EpdFontFamily::REGULAR, EpdFontFamily::REGULAR}, {}, {}, BlockStyle(), {},
+                    {}, {}, {}, /*paragraphStartWord=*/0);
+    TextBlock::DropCap cap;
+    cap.cp = 'T';
+    cap.prefixCp = 0x2014;  // —
+    cap.scale = 4;
+    cap.opensWord = opensWord;
+    block.setDropCap(cap);
+    const auto restored = roundTrip(block, "drop-cap.bin");
+    ASSERT_NE(restored, nullptr);
+    EXPECT_EQ(restored->dropCapOpensWord(0), opensWord);
+    EXPECT_FALSE(restored->dropCapOpensWord(1));
+    EXPECT_EQ(restored->dropCapTextBefore(0), opensWord ? "\xE2\x80\x94T" : "\xE2\x80\x94T ");
+  }
+  TextBlock plain({"he"}, {0}, {EpdFontFamily::REGULAR}, {}, {});
+  EXPECT_EQ(plain.dropCapTextBefore(0), "");
+}
+
+TEST(TextBlockDisplay, RoundTripsTheNoGuidelineFlag) {
+  for (const bool none : {false, true}) {
+    BlockStyle style;
+    style.noGuideline = none;
+    const auto restored =
+        roundTrip(TextBlock({"Title"}, {0}, {EpdFontFamily::REGULAR}, {}, {}, style), "no-guideline.bin");
+    ASSERT_NE(restored, nullptr);
+    EXPECT_EQ(restored->getBlockStyle().noGuideline, none);
+  }
+}
+
 TEST(TextBlockDisplay, RejectsACorruptDisplayOffset) {
   const std::vector<std::string> words = {"\xE0\xA6\x95", "\xE0\xA6\x96"};
   TextBlock block(words, {0, 20}, {EpdFontFamily::REGULAR, EpdFontFamily::REGULAR}, {}, {}, BlockStyle(), {}, {}, {},
@@ -87,6 +128,97 @@ TEST(TextBlockDisplay, RejectsACorruptDisplayOffset) {
   HalFile in;
   ASSERT_TRUE(in.open(path.c_str(), "rb"));
   EXPECT_EQ(TextBlock::deserialize(in), nullptr);
+  std::remove(path.c_str());
+}
+
+TEST(TextBlockDisplay, TellsLowMemoryFromADamagedRecord) {
+  const std::vector<std::string> words = {"abc", "def"};
+  const TextBlock block(words, {0, 20}, {EpdFontFamily::REGULAR, EpdFontFamily::REGULAR}, {}, {}, BlockStyle(), {});
+  const std::string path = tempPath("low-memory.bin");
+  {
+    HalFile out;
+    ASSERT_TRUE(out.open(path.c_str(), "wb"));
+    ASSERT_TRUE(block.serialize(out));
+  }
+  bool lowMemory = false;
+  {
+    HalFile in;
+    ASSERT_TRUE(in.open(path.c_str(), "rb"));
+    refuseArrays = true;
+    const auto restored = TextBlock::deserialize(in, &lowMemory);
+    refuseArrays = false;
+    EXPECT_EQ(restored, nullptr);
+    EXPECT_TRUE(lowMemory);
+  }
+  std::filesystem::resize_file(path, 12);
+  lowMemory = false;
+  {
+    HalFile in;
+    ASSERT_TRUE(in.open(path.c_str(), "rb"));
+    EXPECT_EQ(TextBlock::deserialize(in, &lowMemory), nullptr);
+    EXPECT_FALSE(lowMemory);
+  }
+  // 9000 words and 60000 bytes of text: no line is that long.
+  const uint8_t header[7] = {0x28, 0x23, 0, 0x60, 0xEA, 0xFF, 0xFF};
+  {
+    HalFile out;
+    ASSERT_TRUE(out.open(path.c_str(), "wb"));
+    out.write(header, sizeof(header));
+  }
+  HalFile in;
+  ASSERT_TRUE(in.open(path.c_str(), "rb"));
+  refuseArrays = true;
+  EXPECT_EQ(TextBlock::deserialize(in, &lowMemory), nullptr);
+  refuseArrays = false;
+  EXPECT_FALSE(lowMemory);
+  std::remove(path.c_str());
+}
+
+TEST(TextBlockDisplay, ALineCutShortIsNotLowMemory) {
+  const TextBlock block({"abc", "def"}, {0, 20}, {EpdFontFamily::REGULAR, EpdFontFamily::REGULAR}, {}, {}, BlockStyle(),
+                        {});
+  const std::string path = tempPath("cut-short.bin");
+  {
+    HalFile out;
+    ASSERT_TRUE(out.open(path.c_str(), "wb"));
+    ASSERT_TRUE(block.serialize(out));
+  }
+  // The file ends inside the line's text, and the heap cannot hold it either.
+  std::filesystem::resize_file(path, 12);
+  HalFile in;
+  ASSERT_TRUE(in.open(path.c_str(), "rb"));
+  bool lowMemory = false;
+  refuseArrays = true;
+  EXPECT_EQ(TextBlock::deserialize(in, &lowMemory), nullptr);
+  refuseArrays = false;
+  EXPECT_FALSE(lowMemory);
+  std::remove(path.c_str());
+}
+
+TEST(TextBlockDisplay, AnyFailedReadFailsTheLine) {
+  const TextBlock block({"abc", "def"}, {0, 20}, {EpdFontFamily::REGULAR, EpdFontFamily::REGULAR}, {}, {}, BlockStyle(),
+                        {"", "ruby"});
+  const std::string path = tempPath("read-error.bin");
+  {
+    HalFile out;
+    ASSERT_TRUE(out.open(path.c_str(), "wb"));
+    ASSERT_TRUE(block.serialize(out));
+  }
+  int reads = 0;
+  for (;; ++reads) {
+    HalFile in;
+    ASSERT_TRUE(in.open(path.c_str(), "rb"));
+    HalFileTest::readsUntilFailure = reads;
+    const auto restored = TextBlock::deserialize(in);
+    const bool failed = HalFileTest::readsUntilFailure < 0;
+    HalFileTest::readsUntilFailure = -1;
+    if (!failed) {
+      EXPECT_NE(restored, nullptr);
+      break;
+    }
+    EXPECT_EQ(restored, nullptr) << "read " << reads;
+  }
+  EXPECT_GT(reads, 25);
   std::remove(path.c_str());
 }
 

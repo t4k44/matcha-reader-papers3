@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include "SettingLabels.h"
 #include "util/GeminiConfig.h"
 #include "util/NightLight.h"
 
@@ -20,11 +21,6 @@ void forEachBaseSetting(const SettingVisitor visit, void* context) {
   sleepScreenValues[CrossPointSettings::TRANSPARENT_CUSTOM] = StrId::STR_TRANSPARENT;
   sleepScreenValues[CrossPointSettings::STATS] = StrId::STR_SLEEP_STATS;
   sleepScreenValues[CrossPointSettings::COVER_TRANSPARENT] = StrId::STR_COVER_TRANSPARENT;
-
-  std::vector<StrId> statusBarClockValues(CrossPointSettings::STATUS_BAR_CLOCK_MODE_COUNT);
-  statusBarClockValues[CrossPointSettings::STATUS_BAR_CLOCK_HIDE] = StrId::STR_HIDE;
-  statusBarClockValues[CrossPointSettings::STATUS_BAR_CLOCK_RIGHT] = StrId::STR_DIR_RIGHT;
-  statusBarClockValues[CrossPointSettings::STATUS_BAR_CLOCK_LEFT] = StrId::STR_DIR_LEFT;
 
   const auto emit = [visit, context](SettingInfo info) { visit(context, info); };
   // --- Sleep ---
@@ -124,10 +120,8 @@ void forEachBaseSetting(const SettingVisitor visit, void* context) {
                            CrossPointSettings::WORD_SPACING_STEP},
                           "wordSpacing", StrId::STR_CAT_READER)
            .withTextSettings());
-  emit(SettingInfo::Enum(StrId::STR_CHARACTER_SPACING, &CrossPointSettings::characterSpacing,
-                         {StrId::STR_SPACING_MINUS_2, StrId::STR_SPACING_MINUS_1, StrId::STR_SPACING_ZERO,
-                          StrId::STR_SPACING_PLUS_1, StrId::STR_SPACING_PLUS_2},
-                         "characterSpacing", StrId::STR_CAT_READER)
+  emit(SettingInfo::StaticEnum(StrId::STR_CHARACTER_SPACING, &CrossPointSettings::characterSpacing,
+                               CHARACTER_SPACING_IDS, "characterSpacing", StrId::STR_CAT_READER)
            .withTextSettings());
   emit(SettingInfo::Value(StrId::STR_SCREEN_MARGIN, &CrossPointSettings::screenMargin,
                           {CrossPointSettings::SCREEN_MARGIN_MIN, CrossPointSettings::SCREEN_MARGIN_MAX,
@@ -137,10 +131,8 @@ void forEachBaseSetting(const SettingVisitor visit, void* context) {
   emit(SettingInfo::Toggle(StrId::STR_BOOK_CSS_MARGINS, &CrossPointSettings::bookCssMargins, "bookCssMargins",
                            StrId::STR_CAT_READER)
            .withTextSettings());
-  emit(SettingInfo::Enum(StrId::STR_PARA_ALIGNMENT, &CrossPointSettings::paragraphAlignment,
-                         {StrId::STR_JUSTIFY, StrId::STR_ALIGN_LEFT, StrId::STR_CENTER, StrId::STR_ALIGN_RIGHT,
-                          StrId::STR_BOOK_S_STYLE},
-                         "paragraphAlignment", StrId::STR_CAT_READER)
+  emit(SettingInfo::StaticEnum(StrId::STR_PARA_ALIGNMENT, &CrossPointSettings::paragraphAlignment, ALIGNMENT_IDS,
+                               "paragraphAlignment", StrId::STR_CAT_READER)
            .withTextSettings());
   emit(SettingInfo::Toggle(StrId::STR_EMBEDDED_STYLE, &CrossPointSettings::embeddedStyle, "embeddedStyle",
                            StrId::STR_CAT_READER)
@@ -148,13 +140,14 @@ void forEachBaseSetting(const SettingVisitor visit, void* context) {
   emit(SettingInfo::Toggle(StrId::STR_FOCUS_READING, &CrossPointSettings::focusReadingEnabled, "focusReadingEnabled",
                            StrId::STR_CAT_READER)
            .withTextSettings());
+  emit(SettingInfo::Toggle(StrId::STR_READING_GUIDELINES, &CrossPointSettings::readingGuidelinesEnabled,
+                           "readingGuidelinesEnabled", StrId::STR_CAT_READER)
+           .withTextSettings());
   emit(SettingInfo::Toggle(StrId::STR_HYPHENATION, &CrossPointSettings::hyphenationEnabled, "hyphenationEnabled",
                            StrId::STR_CAT_READER)
            .withTextSettings());
-  emit(SettingInfo::Enum(
-      StrId::STR_ORIENTATION, &CrossPointSettings::orientation,
-      {StrId::STR_PORTRAIT, StrId::STR_LANDSCAPE_CW, StrId::STR_ORIENTATION_INVERTED, StrId::STR_LANDSCAPE_CCW},
-      "orientation", StrId::STR_CAT_READER));
+  emit(SettingInfo::StaticEnum(StrId::STR_ORIENTATION, &CrossPointSettings::orientation, ORIENTATION_IDS, "orientation",
+                               StrId::STR_CAT_READER));
   emit(SettingInfo::Enum(StrId::STR_TATEGAKI, &CrossPointSettings::tategaki,
                          {StrId::STR_VERTICAL_AUTOMATIC, StrId::STR_STATE_ON, StrId::STR_STATE_OFF}, "tategaki",
                          StrId::STR_CAT_READER)
@@ -212,29 +205,19 @@ void forEachBaseSetting(const SettingVisitor visit, void* context) {
                          {StrId::STR_FRONTLIGHT, StrId::STR_NIGHT_MODE, StrId::STR_TOUCH_READER_CONTROLS},
                          "slideSwitchAction", StrId::STR_CAT_CONTROLS));
 #endif
-  // Inverted Swipe is Matcha-only, for right-to-left vertical reading. It is stored after
-  // Disabled (append-only indices) but offered beside Inverted Tap, which is what the
-  // enumOrder below does -- presentation only, stored values unchanged.
-  emit(SettingInfo::Enum(StrId::STR_NEXT_PAGE_GESTURE, &CrossPointSettings::pageTurnGesture,
-                         {StrId::STR_TAP_AND_SWIPE, StrId::STR_TAP_ONLY, StrId::STR_SWIPE_ONLY, StrId::STR_INVERTED_TAP,
-                          StrId::STR_DISABLED, StrId::STR_STATE_INVERTED_SWIPE},
-                         "pageTurnGesture", StrId::STR_CAT_CONTROLS)
-           .withEnumOrder({CrossPointSettings::TAP_AND_SWIPE, CrossPointSettings::TAP_ONLY,
-                           CrossPointSettings::SWIPE_ONLY, CrossPointSettings::INVERTED_TAP,
-                           CrossPointSettings::INVERTED_SWIPE, CrossPointSettings::PAGE_TURN_GESTURE_DISABLED}));
-  emit(SettingInfo::Enum(StrId::STR_PREV_PAGE_GESTURE, &CrossPointSettings::previousPageGesture,
-                         {StrId::STR_TAP_AND_SWIPE, StrId::STR_TAP_ONLY, StrId::STR_SWIPE_ONLY, StrId::STR_INVERTED_TAP,
-                          StrId::STR_DISABLED, StrId::STR_STATE_INVERTED_SWIPE},
-                         "previousPageGesture", StrId::STR_CAT_CONTROLS)
-           .withEnumOrder({CrossPointSettings::TAP_AND_SWIPE, CrossPointSettings::TAP_ONLY,
-                           CrossPointSettings::SWIPE_ONLY, CrossPointSettings::INVERTED_TAP,
-                           CrossPointSettings::INVERTED_SWIPE, CrossPointSettings::PAGE_TURN_GESTURE_DISABLED}));
-  // Persisted under the legacy "tapForReaderMenu" key: old saves map
-  // 0 = Off, 1 = Tap.
-  emit(SettingInfo::Enum(StrId::STR_SHOW_READER_MENU, &CrossPointSettings::showReaderMenu,
-                         {StrId::STR_STATE_OFF, StrId::STR_STATE_TAP, StrId::STR_STATE_SWIPE_UP}, "tapForReaderMenu",
-                         StrId::STR_CAT_CONTROLS)
-           .withEnumOrder(showReaderMenuOrder()));
+  // Inverted is for right-to-left vertical reading.
+  emit(SettingInfo::Enum(StrId::STR_SWIPE_NEXT_PAGE, &CrossPointSettings::nextPageSwipe,
+                         {StrId::STR_STATE_OFF, StrId::STR_STATE_ON, StrId::STR_STATE_INVERTED_SWIPE}, "nextPageSwipe",
+                         StrId::STR_CAT_CONTROLS));
+  emit(SettingInfo::Enum(StrId::STR_SWIPE_PREV_PAGE, &CrossPointSettings::prevPageSwipe,
+                         {StrId::STR_STATE_OFF, StrId::STR_STATE_ON, StrId::STR_STATE_INVERTED_SWIPE}, "prevPageSwipe",
+                         StrId::STR_CAT_CONTROLS));
+#if FREEINK_CAP_TOUCH && FREEINK_CAP_FRONTLIGHT
+  emit(SettingInfo::Toggle(StrId::STR_EDGE_LIGHT_SWIPES, &CrossPointSettings::edgeLightSwipes, "edgeLightSwipes",
+                           StrId::STR_CAT_CONTROLS));
+#endif
+  emit(SettingInfo::Toggle(StrId::STR_SWIPE_UP_READER_MENU, &CrossPointSettings::menuSwipeUp, "menuSwipeUp",
+                           StrId::STR_CAT_CONTROLS));
 
   // --- Shortcuts ---
   // STR_CAT_SHORTCUTS is not one of the four sections: these rows are reached through the
@@ -247,6 +230,9 @@ void forEachBaseSetting(const SettingVisitor visit, void* context) {
   emit(SettingInfo::Enum(StrId::STR_POWER_UP_ACTION, &CrossPointSettings::powerUpAction, sideButtonActionLabels(),
                          "powerUpAction", StrId::STR_CAT_SHORTCUTS)
            .withEnumOrder(sideButtonOrder(/*powerUp=*/true)));
+  emit(SettingInfo::Enum(StrId::STR_POWER_DOWN_ACTION, &CrossPointSettings::powerDownAction, sideButtonActionLabels(),
+                         "powerDownAction", StrId::STR_CAT_SHORTCUTS)
+           .withEnumOrder(powerDownButtonOrder()));
   // Power double click: every board whose power button is not also its Confirm.
   if (CrossPointSettings::hasPowerDoubleClick()) emit(buildDoublePowerButtonSetting());
   // Word Lookup keeps index 5 on every board -- it is Matcha's and already persisted.
@@ -256,11 +242,7 @@ void forEachBaseSetting(const SettingVisitor visit, void* context) {
   // Labels stay indexed BY STORED VALUE; withEnumOrder() only decides what the menu offers
   // first. Previous Page sits at 7 because appending was the only safe place for it, and
   // reading it seven rows below Next Page was confusing -- so the two are offered together.
-  emit(SettingInfo::Enum(StrId::STR_SHORT_PWR_BTN, &CrossPointSettings::shortPwrBtn,
-                         {StrId::STR_STATE_OFF, StrId::STR_SLEEP, StrId::STR_NEXT_PAGE_OPT, StrId::STR_FORCE_REFRESH,
-                          StrId::STR_FOOTNOTES, StrId::STR_WORD_LOOKUP, StrId::STR_CONFIRM, StrId::STR_PREVIOUS_PAGE,
-                          StrId::STR_SAVE_CLIPPING, StrId::STR_BOOKMARK_OPTION, StrId::STR_KOSYNC,
-                          StrId::STR_READER_MENU, StrId::STR_SYNC_STATS_CLOCK, StrId::STR_CLOCK_SYNC},
+  emit(SettingInfo::Enum(StrId::STR_SHORT_PWR_BTN, &CrossPointSettings::shortPwrBtn, shortPowerButtonLabels(),
                          "shortPwrBtn", StrId::STR_CAT_SHORTCUTS)
            .withEnumOrder(shortPowerButtonOrder()));
   // Erased below unless the QMI8658 IMU is present (X3).
@@ -336,7 +318,7 @@ void forEachBaseSetting(const SettingVisitor visit, void* context) {
              gemini::readKey(key);
              return key;
            },
-           [](const std::string& v) { gemini::writeKey(v); }, "geminiApiKey", StrId::STR_TRANSLATION_SETTINGS)
+           [](const std::string& v) { return gemini::writeKey(v); }, "geminiApiKey", StrId::STR_TRANSLATION_SETTINGS)
            .withObfuscated());
   emit(SettingInfo::DynamicEnum(
       StrId::STR_GEMINI_MODEL,
@@ -344,17 +326,16 @@ void forEachBaseSetting(const SettingVisitor visit, void* context) {
       [] { return static_cast<uint8_t>(gemini::modelChoice()); },
       [](const uint8_t v) {
         // Custom takes its name from the field below.
-        if (v == static_cast<uint8_t>(gemini::ModelChoice::Default)) gemini::writeModel("");
-        if (v == static_cast<uint8_t>(gemini::ModelChoice::Lite)) gemini::writeModel(gemini::LITE_MODEL);
+        if (v == static_cast<uint8_t>(gemini::ModelChoice::Default)) return gemini::writeModel("");
+        if (v == static_cast<uint8_t>(gemini::ModelChoice::Lite)) return gemini::writeModel(gemini::LITE_MODEL);
+        return true;
       },
       "geminiModelChoice", StrId::STR_TRANSLATION_SETTINGS));
   emit(SettingInfo::DynamicString(
       StrId::STR_GEMINI_CUSTOM_MODEL,
       [] { return gemini::modelChoice() == gemini::ModelChoice::Custom ? gemini::readModel() : std::string(); },
-      [](const std::string& v) {
-        if (!v.empty()) gemini::writeModel(v);
-      },
-      "geminiCustomModel", StrId::STR_TRANSLATION_SETTINGS));
+      [](const std::string& v) { return v.empty() || gemini::writeModel(v); }, "geminiCustomModel",
+      StrId::STR_TRANSLATION_SETTINGS));
   {
     std::vector<StrId> labels;
     labels.reserve(gemini::TARGET_LANGUAGE_COUNT + 1);
@@ -366,7 +347,7 @@ void forEachBaseSetting(const SettingVisitor visit, void* context) {
   // Used when Translate To is Custom.
   emit(SettingInfo::DynamicString(
       StrId::STR_XLAT_CUSTOM_LANGUAGE, [] { return gemini::readCustomLanguage(); },
-      [](const std::string& v) { gemini::writeCustomLanguage(v); }, "translationCustomLanguage",
+      [](const std::string& v) { return gemini::writeCustomLanguage(v); }, "translationCustomLanguage",
       StrId::STR_TRANSLATION_SETTINGS));
 
   // --- KOReader Sync (web-only, uses KOReaderCredentialStore) ---
@@ -374,14 +355,14 @@ void forEachBaseSetting(const SettingVisitor visit, void* context) {
       StrId::STR_KOREADER_USERNAME, [] { return KOREADER_STORE.getUsername(); },
       [](const std::string& v) {
         KOREADER_STORE.setCredentials(v, KOREADER_STORE.getPassword());
-        KOREADER_STORE.saveToFile();
+        return KOREADER_STORE.saveToFile();
       },
       "koUsername", StrId::STR_KOREADER_SYNC));
   emit(SettingInfo::DynamicString(
            StrId::STR_KOREADER_PASSWORD, [] { return KOREADER_STORE.getPassword(); },
            [](const std::string& v) {
              KOREADER_STORE.setCredentials(KOREADER_STORE.getUsername(), v);
-             KOREADER_STORE.saveToFile();
+             return KOREADER_STORE.saveToFile();
            },
            "koPassword", StrId::STR_KOREADER_SYNC)
            .withObfuscated());
@@ -389,21 +370,21 @@ void forEachBaseSetting(const SettingVisitor visit, void* context) {
       StrId::STR_SYNC_SERVER_URL, [] { return KOREADER_STORE.getServerUrl(); },
       [](const std::string& v) {
         KOREADER_STORE.setServerUrl(v);
-        KOREADER_STORE.saveToFile();
+        return KOREADER_STORE.saveToFile();
       },
       "koServerUrl", StrId::STR_KOREADER_SYNC));
   emit(SettingInfo::DynamicString(
       StrId::STR_KOREADER_CUSTOM_HEADER_1_NAME, [] { return KOREADER_STORE.getCustomHeaders()[0].name; },
       [](const std::string& v) {
         KOREADER_STORE.setCustomHeader(0, v, KOREADER_STORE.getCustomHeaders()[0].value);
-        KOREADER_STORE.saveToFile();
+        return KOREADER_STORE.saveToFile();
       },
       "koHeader1Name", StrId::STR_KOREADER_SYNC));
   emit(SettingInfo::DynamicString(
            StrId::STR_KOREADER_CUSTOM_HEADER_1_VALUE, [] { return KOREADER_STORE.getCustomHeaders()[0].value; },
            [](const std::string& v) {
              KOREADER_STORE.setCustomHeader(0, KOREADER_STORE.getCustomHeaders()[0].name, v);
-             KOREADER_STORE.saveToFile();
+             return KOREADER_STORE.saveToFile();
            },
            "koHeader1Value", StrId::STR_KOREADER_SYNC)
            .withObfuscated());
@@ -411,14 +392,14 @@ void forEachBaseSetting(const SettingVisitor visit, void* context) {
       StrId::STR_KOREADER_CUSTOM_HEADER_2_NAME, [] { return KOREADER_STORE.getCustomHeaders()[1].name; },
       [](const std::string& v) {
         KOREADER_STORE.setCustomHeader(1, v, KOREADER_STORE.getCustomHeaders()[1].value);
-        KOREADER_STORE.saveToFile();
+        return KOREADER_STORE.saveToFile();
       },
       "koHeader2Name", StrId::STR_KOREADER_SYNC));
   emit(SettingInfo::DynamicString(
            StrId::STR_KOREADER_CUSTOM_HEADER_2_VALUE, [] { return KOREADER_STORE.getCustomHeaders()[1].value; },
            [](const std::string& v) {
              KOREADER_STORE.setCustomHeader(1, KOREADER_STORE.getCustomHeaders()[1].name, v);
-             KOREADER_STORE.saveToFile();
+             return KOREADER_STORE.saveToFile();
            },
            "koHeader2Value", StrId::STR_KOREADER_SYNC)
            .withObfuscated());
@@ -427,7 +408,7 @@ void forEachBaseSetting(const SettingVisitor visit, void* context) {
       [] { return static_cast<uint8_t>(KOREADER_STORE.getServerType()); },
       [](uint8_t v) {
         KOREADER_STORE.setServerType(static_cast<KOReaderServerType>(v));
-        KOREADER_STORE.saveToFile();
+        return KOREADER_STORE.saveToFile();
       },
       "koServerType", StrId::STR_KOREADER_SYNC));
   emit(SettingInfo::DynamicEnum(
@@ -435,7 +416,7 @@ void forEachBaseSetting(const SettingVisitor visit, void* context) {
       [] { return static_cast<uint8_t>(KOREADER_STORE.getMatchMethod()); },
       [](uint8_t v) {
         KOREADER_STORE.setMatchMethod(static_cast<DocumentMatchMethod>(v));
-        KOREADER_STORE.saveToFile();
+        return KOREADER_STORE.saveToFile();
       },
       "koMatchMethod", StrId::STR_KOREADER_SYNC));
   emit(SettingInfo::DynamicEnum(
@@ -443,7 +424,7 @@ void forEachBaseSetting(const SettingVisitor visit, void* context) {
       [] { return static_cast<uint8_t>(KOREADER_STORE.getSendMetadata()); },
       [](uint8_t v) {
         KOREADER_STORE.setSendMetadata(v != 0);
-        KOREADER_STORE.saveToFile();
+        return KOREADER_STORE.saveToFile();
       },
       "koSendMetadata", StrId::STR_KOREADER_SYNC));
   emit(SettingInfo::DynamicEnum(
@@ -451,25 +432,25 @@ void forEachBaseSetting(const SettingVisitor visit, void* context) {
       [] { return static_cast<uint8_t>(KOREADER_STORE.getSyncBehavior()); },
       [](uint8_t v) {
         KOREADER_STORE.setSyncBehavior(static_cast<KOReaderSyncBehavior>(v));
-        KOREADER_STORE.saveToFile();
+        return KOREADER_STORE.saveToFile();
       },
       "koSyncBehavior", StrId::STR_KOREADER_SYNC));
   emit(SettingInfo::DynamicEnum(
       StrId::STR_SYNC_CLIPPINGS, {StrId::STR_STATE_OFF, StrId::STR_STATE_ON},
       [] { return static_cast<uint8_t>(KOREADER_STORE.getSyncClippings()); },
       [](uint8_t v) {
-        if (KOREADER_STORE.getSyncClippings() == (v != 0)) return;
+        if (KOREADER_STORE.getSyncClippings() == (v != 0)) return true;
         KOREADER_STORE.setSyncClippings(v != 0);
-        KOREADER_STORE.saveToFile();
+        return KOREADER_STORE.saveToFile();
       },
       "koSyncClippings", StrId::STR_KOREADER_SYNC));
   emit(SettingInfo::DynamicEnum(
       StrId::STR_SYNC_ON_SLEEP, {StrId::STR_STATE_OFF, StrId::STR_STATE_ON},
       [] { return static_cast<uint8_t>(KOREADER_STORE.getSyncOnSleep()); },
       [](uint8_t v) {
-        if (KOREADER_STORE.getSyncOnSleep() == (v != 0)) return;
+        if (KOREADER_STORE.getSyncOnSleep() == (v != 0)) return true;
         KOREADER_STORE.setSyncOnSleep(v != 0);
-        KOREADER_STORE.saveToFile();
+        return KOREADER_STORE.saveToFile();
       },
       "koSyncOnSleep", StrId::STR_KOREADER_SYNC));
   // --- Status Bar Settings (web-only, uses StatusBarSettingsActivity) ---
@@ -483,24 +464,21 @@ void forEachBaseSetting(const SettingVisitor visit, void* context) {
   emit(SettingInfo::Enum(StrId::STR_CHARACTER_COUNT, &CrossPointSettings::statusBarCharCount,
                          {StrId::STR_CHAPTER, StrId::STR_BOOK, StrId::STR_HIDE}, "statusBarCharCount",
                          StrId::STR_CUSTOMISE_STATUS_BAR));
-  emit(SettingInfo::Enum(StrId::STR_PROGRESS_BAR, &CrossPointSettings::statusBarProgressBar,
-                         {StrId::STR_BOOK, StrId::STR_CHAPTER, StrId::STR_HIDE}, "statusBarProgressBar",
-                         StrId::STR_CUSTOMISE_STATUS_BAR));
-  emit(SettingInfo::Enum(StrId::STR_PROGRESS_BAR_THICKNESS, &CrossPointSettings::statusBarProgressBarThickness,
-                         {StrId::STR_PROGRESS_BAR_THIN, StrId::STR_PROGRESS_BAR_MEDIUM, StrId::STR_PROGRESS_BAR_THICK},
-                         "statusBarProgressBarThickness", StrId::STR_CUSTOMISE_STATUS_BAR));
-  emit(SettingInfo::Enum(StrId::STR_TITLE, &CrossPointSettings::statusBarTitle,
-                         {StrId::STR_BOOK, StrId::STR_CHAPTER, StrId::STR_HIDE}, "statusBarTitle",
-                         StrId::STR_CUSTOMISE_STATUS_BAR));
+  emit(SettingInfo::StaticEnum(StrId::STR_PROGRESS_BAR, &CrossPointSettings::statusBarProgressBar, PROGRESS_BAR_IDS,
+                               "statusBarProgressBar", StrId::STR_CUSTOMISE_STATUS_BAR));
+  emit(SettingInfo::StaticEnum(StrId::STR_PROGRESS_BAR_THICKNESS, &CrossPointSettings::statusBarProgressBarThickness,
+                               PROGRESS_BAR_THICKNESS_IDS, "statusBarProgressBarThickness",
+                               StrId::STR_CUSTOMISE_STATUS_BAR));
+  emit(SettingInfo::StaticEnum(StrId::STR_TITLE, &CrossPointSettings::statusBarTitle, STATUS_BAR_TITLE_IDS,
+                               "statusBarTitle", StrId::STR_CUSTOMISE_STATUS_BAR));
   emit(SettingInfo::Toggle(StrId::STR_BATTERY, &CrossPointSettings::statusBarBattery, "statusBarBattery",
                            StrId::STR_CUSTOMISE_STATUS_BAR));
-  emit(SettingInfo::Enum(StrId::STR_XTC_STATUS_BAR, &CrossPointSettings::xtcStatusBarMode,
-                         {StrId::STR_HIDE, StrId::STR_BOTTOM, StrId::STR_TOP}, "xtcStatusBarMode",
-                         StrId::STR_CUSTOMISE_STATUS_BAR));
+  emit(SettingInfo::StaticEnum(StrId::STR_XTC_STATUS_BAR, &CrossPointSettings::xtcStatusBarMode, XTC_STATUS_BAR_IDS,
+                               "xtcStatusBarMode", StrId::STR_CUSTOMISE_STATUS_BAR));
   // Clock entries (persistence + web settings; the device UI is
   // ClockSettingsActivity under System settings).
-  emit(SettingInfo::Enum(StrId::STR_CLOCK, &CrossPointSettings::statusBarClock, std::move(statusBarClockValues),
-                         "statusBarClock", StrId::STR_CUSTOMISE_STATUS_BAR));
+  emit(SettingInfo::StaticEnum(StrId::STR_CLOCK, &CrossPointSettings::statusBarClock, STATUS_BAR_CLOCK_IDS,
+                               "statusBarClock", StrId::STR_CUSTOMISE_STATUS_BAR));
   // LEGACY: retired quarter-hour UTC offset (biased by 48). Persisted so
   // timezones::activeIndex() can migrate it into clockTimezone.
   emit(SettingInfo::Value(StrId::STR_CLOCK, &CrossPointSettings::clockUtcOffsetQ, {0, 104, 1}, "clockUtcOffsetQ",

@@ -44,8 +44,10 @@ struct HalGPIO {
   unsigned long getHeldTime() const { return 900; }
   unsigned long getPowerButtonHeldTime() const { return powerHeldMs; }
   bool wasCapacitivePagePressed() const { return false; }
-  bool hasHomeKey() const { return false; }
-  bool wasHomeKeyTapped() const { return false; }
+  bool homeKey = false;
+  bool hasHomeKey() const { return homeKey; }
+  bool homeKeyTapped = false;
+  bool wasHomeKeyTapped() const { return homeKeyTapped; }
   bool wasHomeKeyLongPressed() const { return false; }
   bool wasHomeKeyPressed() const { return false; }
   bool wasTouchActivity() const { return false; }
@@ -90,7 +92,8 @@ inline bool hasTouch() { return false; }
 bool MappedInputManager::mapButton(Button b, bool (HalGPIO::*fn)(uint8_t) const) const {
   return (gpio.*fn)(static_cast<uint8_t>(b));
 }
-bool MappedInputManager::wasBottomEdgeUpSwipe() const { return false; }
+bool bottomSwipe = false;
+bool MappedInputManager::wasBottomEdgeUpSwipe() const { return bottomSwipe; }
 bool MappedInputManager::wasBackGesture() const { return false; }
 MappedInputManager::SwipeDir MappedInputManager::wasSwipe(int*, int*) const { return SwipeDir::None; }
 """ + "\n".join(methods) + r"""
@@ -106,6 +109,34 @@ int main() {
   input.update();
   assert(!input.wasHomeGesture());
 #endif
+  // With a Home key the bottom edge belongs to Swipe Up for Reader Menu. The Home action works either way.
+  for (bool homeKey : {false, true}) {
+    gpio.homeKey = homeKey;
+    input.update();
+    bottomSwipe = true;
+    assert(input.wasHomeGesture() == !homeKey);
+    bottomSwipe = false;
+    assert(!input.wasHomeGesture());
+  }
+  SETTINGS.homeButtonDoubleTapAction = static_cast<int>(HomeButtonAction::Ignore);
+  gpio.homeKeyTapped = true;
+  input.update();
+  assert(input.wasHomeGesture());
+  gpio.homeKeyTapped = false;
+  gpio.homeKey = false;
+  input.update();
+  assert(!input.wasHomeGesture());
+
+  // Power + Up or Down set to Confirm outlives the passes the combination takes, until it is cleared.
+  input.setComboAction(static_cast<uint8_t>(SideButtonAction::Confirm));
+  input.update();
+  input.update();
+  assert(input.wasReleased(Button::Confirm) && input.wasPressed(Button::Confirm));
+  assert(!input.wasReleased(Button::Back));
+  assert(input.getHeldTime() == 0);  // a long combination is still a plain Confirm
+  input.clearComboAction();
+  assert(input.getHeldTime() == 900);
+  assert(!input.wasReleased(Button::Confirm) && !input.wasPressed(Button::Confirm));
   struct Mapping { RemoteButton remote; Button button; Button other; };
   for (const auto mapping : {
       Mapping{RemoteButton::Confirm, Button::Confirm, Button::Back},
@@ -238,7 +269,10 @@ int main() {
 """
 harness = harness.replace("POWER_ACTIONS", power_actions)
 manager_source = (ROOT / "src/activities/ActivityManager.cpp").read_text()
-remote_turn = "bool ActivityManager::remoteTurn(" + manager_source.split(
+remote_shortcut = "bool ActivityManager::remoteShortcut(" + manager_source.split(
+    "bool ActivityManager::remoteShortcut(", 1
+)[1].split("bool ActivityManager::remoteTurn(", 1)[0]
+remote_turn = remote_shortcut + "bool ActivityManager::remoteTurn(" + manager_source.split(
     "bool ActivityManager::remoteTurn(", 1
 )[1].split("bool ActivityManager::handleForcedRefresh()", 1)[0]
 harness = harness.replace("int main() {", r"""
@@ -252,16 +286,35 @@ struct RenderLock {
 };
 constexpr int MAX_QUEUED_REMOTE_TURNS = 3;
 constexpr unsigned long QUEUED_REMOTE_TURN_MAX_AGE_MS = 4000;
+namespace bleturner {
+bool radioStopped = true;
+bool beforeScreenChange(uint32_t, bool) { return radioStopped; }
+int connects = 0;
+void requestConnect() { connects++; }
+}
 struct ReaderActivity {
   std::atomic<bool> pageRendered{true};
+  std::atomic<bool> chapterChanging{false};
   bool menu = false;
-  int pages = 0, chapters = 0, interrupts = 0;
+  int pages = 0, chapters = 0, interrupts = 0, remoteTurns = 0;
+  void noteRemoteTurn() { remoteTurns++; }
   bool inputOverPage() const { return menu; }
   void interruptBackgroundWork() { interrupts++; }
   int menus = 0;
-  bool remoteShortcut(bool readerMenu) { menus += readerMenu ? 1 : 0; return true; }
+  int bookmarkedPage = -1, syncedPage = -1;
+  bool autoTurn = true;
+  void stopAutoPageTurn() { autoTurn = false; }
+  bool startProgressSync() { syncedPage = pages; return true; }
+  bool loading = false, shortcuts = true;
+  bool supportsRemoteShortcuts() const { return shortcuts; }
+  bool remoteShortcut(RemoteShortcut shortcut) {
+    if (loading) return false;
+    if (shortcut == RemoteShortcut::Bookmark) bookmarkedPage = pages;
+    menus += shortcut == RemoteShortcut::ReaderMenu ? 1 : 0;
+    return true;
+  }
   bool pageTurn(bool forward) { pages += forward ? 1 : -1; return true; }
-  bool skipPages(int step) { chapters += step; return true; }
+  bool skipPages(int step) { chapters += step; chapterChanging = true; return true; }
 };
 struct ActivityManager {
   MappedInputManager& mappedInput;
@@ -269,19 +322,26 @@ struct ActivityManager {
   bool context = true, foregroundReaderShown = true;
   std::atomic<bool> requestedUpdate{false};
   uint32_t screenVisit = 1;
-  enum class QueuedShortcut : uint8_t { None, ReaderMenu, SaveQuote };
   int8_t queuedRemoteTurns = 0;
   RemoteButton queuedRemoteClick = RemoteButton::None;
-  QueuedShortcut queuedRemoteShortcut = QueuedShortcut::None;
+  RemoteShortcut queuedRemoteShortcut = RemoteShortcut::None;
+  int8_t queuedTurnsBeforeBookmark = 0;
+  bool queuedRemoteSync = false, radioStoppedForSync = false;
+  enum class PendingAction { None, Replace };
+  PendingAction pendingAction = PendingAction::None;
   uint32_t queuedRemoteTurnVisit = 0;
   unsigned long queuedRemoteTurnAtMs = 0;
   void noteQueuedRemoteInput();
+  bool remoteBookmarkWaiting() const {
+    return queuedRemoteTurnVisit == screenVisit && queuedRemoteShortcut == RemoteShortcut::Bookmark;
+  }
   bool isRemoteReaderContext() const { return context; }
-  bool isForegroundReader() const { return foregroundReaderShown; }
   ReaderActivity* foregroundReader() const { return foregroundReaderShown ? currentActivity.get() : nullptr; }
   bool remoteClick(RemoteButton button) { return mappedInput.injectRemoteClick(button); }
   void requestUpdate() {}
   bool remoteTurn(bool forward, bool chapter);
+  bool remoteShortcut(RemoteShortcut shortcut);
+  bool remoteSync();
   bool applyQueuedRemoteInput();
 };
 """ + remote_turn + r"""
@@ -290,6 +350,7 @@ void checkRouting(MappedInputManager& input) {
   input.update();
   assert(manager.remoteTurn(true, false));
   assert(manager.currentActivity->pages == 1 && !input.hasRemoteClick());
+  assert(manager.currentActivity->remoteTurns == 1);  // the turn earns the book's session
   for (bool reader : {true, false}) {
     manager.foregroundReaderShown = reader;
     manager.currentActivity->menu = true;
@@ -309,6 +370,7 @@ void checkRouting(MappedInputManager& input) {
   assert(!manager.remoteTurn(true, false));
 }
 void checkQueue(MappedInputManager& input) {
+  bleturner::connects = 0;
   ActivityManager manager{input};
   input.update();
   // Presses during a draw are kept, capped at three, and interrupt the render task's background work.
@@ -321,6 +383,17 @@ void checkQueue(MappedInputManager& input) {
   for (int i = 0; i < 3; i++) assert(manager.applyQueuedRemoteInput());
   assert(!manager.applyQueuedRemoteInput());
   assert(manager.currentActivity->pages == 3);
+  assert(manager.currentActivity->remoteTurns == 3);  // replayed turns earn the session too
+  // Next chapter, then next page before the chapter is drawn: the turn waits for the new chapter.
+  assert(manager.remoteTurn(true, true) && manager.remoteTurn(true, false));
+  assert(!manager.applyQueuedRemoteInput() && manager.currentActivity->pages == 3);
+  manager.currentActivity->chapterChanging = false;
+  assert(manager.applyQueuedRemoteInput() && manager.currentActivity->pages == 4);
+  // A second skip needs no page, and drops the turn meant for the chapter it leaves.
+  assert(manager.remoteTurn(true, true) && manager.remoteTurn(true, false) && manager.remoteTurn(true, true));
+  manager.currentActivity->chapterChanging = false;
+  assert(!manager.applyQueuedRemoteInput() && manager.currentActivity->chapters == 3);
+  assert(manager.remoteTurn(false, false) && manager.currentActivity->pages == 3);
   // Opposite turns cancel; a changed screen drops what is left.
   RenderLock::busy = true;
   assert(manager.remoteTurn(true, false) && manager.remoteTurn(false, false) && manager.remoteTurn(false, false));
@@ -331,9 +404,73 @@ void checkQueue(MappedInputManager& input) {
   manager.queuedRemoteTurnVisit = manager.screenVisit;
   manager.queuedRemoteTurnAtMs = millis();
   manager.queuedRemoteTurns = 2;
-  manager.queuedRemoteShortcut = ActivityManager::QueuedShortcut::ReaderMenu;
+  manager.queuedRemoteShortcut = RemoteShortcut::ReaderMenu;
   assert(manager.applyQueuedRemoteInput() && manager.currentActivity->menus == 1);
   assert(!manager.applyQueuedRemoteInput() && manager.currentActivity->pages == 3);
+  // A held bookmark stays on the page: next, next, bookmark, next marks page 5 and ends on page 6.
+  RenderLock::busy = true;
+  assert(manager.remoteTurn(true, false) && manager.remoteTurn(true, false));
+  assert(manager.remoteShortcut(RemoteShortcut::Bookmark) && manager.remoteTurn(true, false));
+  RenderLock::busy = false;
+  assert(manager.applyQueuedRemoteInput() && manager.applyQueuedRemoteInput());
+  manager.currentActivity->loading = true;  // the turn crossed into a chapter that is not loaded yet
+  assert(!manager.applyQueuedRemoteInput() && manager.currentActivity->bookmarkedPage == -1);
+  manager.currentActivity->loading = false;
+  assert(manager.applyQueuedRemoteInput() && manager.currentActivity->bookmarkedPage == 5);
+  assert(manager.applyQueuedRemoteInput() && manager.currentActivity->pages == 6);
+  assert(!manager.applyQueuedRemoteInput());
+  // Presses that arrive after the drawing ended do not overtake the ones still waiting.
+  RenderLock::busy = true;
+  assert(manager.remoteTurn(true, false));
+  RenderLock::busy = false;
+  assert(manager.remoteShortcut(RemoteShortcut::Bookmark) && manager.remoteTurn(true, false));
+  assert(manager.currentActivity->pages == 6 && manager.currentActivity->bookmarkedPage == 5);
+  while (manager.applyQueuedRemoteInput()) {
+  }
+  assert(manager.currentActivity->bookmarkedPage == 7 && manager.currentActivity->pages == 8);
+  // A book without shortcuts refuses the bookmark at once, so it cannot hold back the turns.
+  manager.currentActivity->shortcuts = false;
+  RenderLock::busy = true;
+  assert(!manager.remoteShortcut(RemoteShortcut::Bookmark) && manager.remoteTurn(true, false));
+  RenderLock::busy = false;
+  assert(manager.applyQueuedRemoteInput() && manager.currentActivity->pages == 9);
+  // A sync runs after the turns before it, and only once the radio has stopped.
+  RenderLock::busy = true;
+  assert(manager.remoteTurn(true, false) && manager.remoteSync() && !manager.currentActivity->autoTurn);
+  assert(!manager.applyQueuedRemoteInput());
+  RenderLock::busy = false;
+  bleturner::radioStopped = false;
+  assert(manager.applyQueuedRemoteInput() && manager.currentActivity->pages == 10);
+  assert(!manager.applyQueuedRemoteInput() && manager.currentActivity->syncedPage == -1);
+  clockMs += 8000;  // a silent remote holds its link longer than queued presses are kept
+  assert(!manager.applyQueuedRemoteInput() && manager.queuedRemoteSync);
+  bleturner::radioStopped = true;
+  assert(manager.applyQueuedRemoteInput() && manager.currentActivity->syncedPage == 10);
+  // The sync screen is on its way: the radio stays off. Once it is in front, nothing is left to do.
+  manager.pendingAction = ActivityManager::PendingAction::Replace;
+  assert(!manager.applyQueuedRemoteInput() && bleturner::connects == 0);
+  manager.pendingAction = ActivityManager::PendingAction::None;
+  manager.screenVisit++;
+  assert(!manager.applyQueuedRemoteInput() && bleturner::connects == 0 && !manager.radioStoppedForSync);
+  // A sync that could not start leaves the book in front: the radio comes back, once.
+  assert(manager.remoteSync() && manager.applyQueuedRemoteInput());
+  assert(!manager.applyQueuedRemoteInput() && !manager.applyQueuedRemoteInput() && bleturner::connects == 1);
+  // The same when a menu opens while the radio is still stopping: first the stop ends, then it reconnects.
+  bleturner::radioStopped = false;
+  assert(manager.remoteSync() && !manager.applyQueuedRemoteInput());
+  manager.currentActivity->menu = true;
+  assert(!manager.applyQueuedRemoteInput() && !manager.applyQueuedRemoteInput() && bleturner::connects == 1);
+  bleturner::radioStopped = true;
+  assert(!manager.applyQueuedRemoteInput() && bleturner::connects == 2);
+  manager.currentActivity->menu = false;
+  // Not over a menu, and not on another screen than the one it was pressed on.
+  manager.currentActivity->syncedPage = -1;
+  manager.currentActivity->menu = true;
+  assert(!manager.remoteSync());
+  manager.currentActivity->menu = false;
+  assert(manager.remoteSync());
+  manager.screenVisit++;
+  assert(!manager.applyQueuedRemoteInput() && manager.currentActivity->syncedPage == -1);
 }
 int main() {
 """)
@@ -455,19 +592,24 @@ wake_validation = main_source.index("  switch (wakeupReason) {")
 wake_validation_end = main_source.index("\n  }\n", wake_validation) + len("\n  }\n")
 frontlight_init = main_source.index("  Frontlight.begin(")
 assert wake_validation_end < frontlight_init < main_source.index("  handleSlideSwitch();", wake_validation_end)
+setup_body = main_source.split("\nvoid setup() {\n", 1)[1].split("\n}\n", 1)[0]
+setup_order = [setup_body.index(call) for call in (
+    "  loadSettingsAndStores();", "  sleepUnlessWakeAccepted(", "  restoreFrontlight(", "  handleSlideSwitch();",
+    "  setupDisplayAndFonts(resume")]
+assert setup_order == sorted(setup_order)
 release_guard = main_source.split("  if (mappedInputManager.wasPowerReleaseConsumed()) {", 1)[1].split(
     "  const bool powerDoubleClickEnabled =", 1)[0]
 sleep_dispatch = main_source.split("  const bool awaitingClickWindow =", 1)[1].split(
     "#if FREEINK_DEVICE_PAPERMONO", 1)[0]
-# This fork also sleeps from a side button there; that path is covered elsewhere.
+# This fork also sleeps from a side button or a Bluetooth remote there; neither belongs to this check.
 side_sleep = sleep_dispatch.index("  // Custom X3/X4 side-button Sleep action")
-side_sleep_end = sleep_dispatch.index("  }\n", side_sleep) + len("  }\n")
+side_sleep_end = sleep_dispatch.index("  // A completed long hold stays consumed", side_sleep)
 sleep_dispatch = sleep_dispatch[:side_sleep] + sleep_dispatch[side_sleep_end:]
 dispatch_harness = r"""
 bool slept = false, forwardedRelease = false;
 void enterDeepSleep() { slept = true; }
 #define LOG_DBG(...) ((void)0)
-void dispatchSleep(MappedInputManager& mappedInputManager, HalGPIO& gpio,
+bool dispatchSleep(MappedInputManager& mappedInputManager, HalGPIO& gpio,
                    bool powerDoubleClickEnabled, unsigned long allowSleepAt,
                    unsigned long loopStartTime = millis()) {
   slept = forwardedRelease = false;
@@ -475,6 +617,7 @@ void dispatchSleep(MappedInputManager& mappedInputManager, HalGPIO& gpio,
   if (mappedInputManager.wasPowerReleaseConsumed()) {
 """ + release_guard + "  const bool awaitingClickWindow =" + sleep_dispatch + r"""
   forwardedRelease = true;
+  return false;
 }
 void checkSleepDispatch(MappedInputManager& input, HalGPIO& gpio) {
   dispatchSleep(input, gpio, false, 0);

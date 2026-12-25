@@ -20,11 +20,81 @@ OTF files through File Transfer.
 ### Option 1: Download from device (recommended)
 
 1. Connect your CrossPoint reader to Wi-Fi
-2. Go to **Settings > Reader > Manage Fonts**
+2. Go to **Settings > Reader > Text Settings**, pick a profile, open **Font** and
+   select **Manage Fonts** at the end of the list
 3. Browse available font families and tap to download
-4. Downloaded fonts appear immediately in **Settings > Reader > Font Family**
+4. Downloaded fonts appear immediately in the **Font** list of every profile
    (see [Coverage variants](#coverage-variants) for the families that share a
    row with the font they widen)
+5. If a download stops or is cancelled, the sizes that are complete stay on the
+   card. If at least one is complete, the family shows **Update** in the list:
+   select it to download the missing sizes
+6. To delete a family that is installed or partly installed, select it and hold
+   **Confirm** for one second (on a touch device, long-press its row), then
+   choose **Confirm** in the dialog. Selecting an installed family that has
+   nothing to update also asks to delete it. Every text profile that used it
+   as reading font, and **UI Font** if it was selected there, go back to the
+   built-in font
+
+On devices with external RAM, each row says which format the family is:
+`cpfont, 8-18 pt` (pre-rendered sizes) or `TTF, any size`. A family that is
+not installed also shows its download size. The list also shows the families
+on the card that the catalog does not list, such as a TTF you copied by hand.
+Hold **Confirm** on one of them to delete it. For a single font file directly
+in `/fonts/` or `/.fonts/`, only the font files with that name there are
+deleted.
+
+### TrueType families from Google Fonts
+
+On devices with external RAM (X4 Pro and others), **Manage Fonts** also offers
+TrueType families from the [google/fonts](https://github.com/google/fonts)
+repository. Their names end in `-TTF`, for example `Literata-TTF` or
+`NotoSerifJP-TTF`, and they are in the same script groups as the `.cpfont`
+families (Latin, Japanese, Korean, Chinese). The ESP32-C3 devices (X3, X4)
+do not show them.
+
+- Variable fonts download their roman file and, where there is one, their
+  italic file. Bold comes from the font's weight axis. Other axes, such as
+  optical size, stay at the font's default.
+- Static families download Regular and Bold only. Italic is slanted by the
+  reader. Klee One has no Bold: its SemiBold file is used. `KleeOneSemiBold-TTF`
+  uses that SemiBold file for normal text: the same textbook shapes with thicker
+  strokes. Families without a Bold file, such as `KleeOneSemiBold-TTF`, Kiwi Maru
+  and Iansui, get a bold made by the reader, which thickens the normal letters.
+- Each family folder also gets the font's `OFL.txt` license.
+- The files come from one fixed commit of google/fonts. The device checks the
+  SHA-256 of every file while it downloads, and the file size on the card,
+  before it replaces anything on the card.
+- Before a download starts, the device checks that the card has room for it.
+  If not, it shows how much space the family needs and how much is free.
+- **Download All** and **Update All** fetch only `.cpfont` families. Download a
+  TTF family from its own row.
+- Delete a TTF family the same way as a `.cpfont` family.
+
+After the download the family is in the **Font** list of every text profile and
+in **Settings > Display > UI Font**.
+
+**TTF or the paired CJK `.cpfont` fonts?** For Japanese and Chinese, both are
+on the list. Korean has TTF families only.
+
+| | `NotoSansJP`, `NotoSerifJP`, ... (`.cpfont`) | `NotoSerifJP-TTF` and other `-TTF` families |
+| --- | --- | --- |
+| Devices | all | external RAM only |
+| Font list | joins the **Noto Sans** / **Noto Serif** row (see [Paired CJK fonts](#paired-cjk-fonts-noto-sans--noto-serif)) | its own row |
+| Sizes | the sizes you download (8 to 18 pt) | every reader size, 8 to 22 pt |
+| Card space | about 50 to 55 MB for all six sizes | 3 to 24 MB per family |
+| Speed | glyphs are ready on the card | the reader draws each new glyph from the font file, so a page with many new kanji takes longer to show |
+| Typefaces | Noto only | Noto, and BIZ UD, Klee One, Zen Old Mincho, Shippori Mincho, Kaisei Tokumin, Iansui, Nanum, Gowun Batang and others |
+
+Choose the `.cpfont` fonts on an X3 or X4, if page speed matters most, or to
+read Japanese and Chinese books with one **Noto** row. Choose a TTF family for
+another typeface, for a size such as 13 or 20 pt, or to save card space.
+Other CJK `.cpfont` families, such as BIZ UD, Klee One and WenKai, have rows of
+their own.
+
+The catalog is `scripts/ttf-font-catalog.yaml`. After a change, run
+`python3 scripts/generate-ttf-font-catalog.py` to write
+`src/TtfFontCatalogData.h` with each file's size and SHA-256.
 
 ### Option 2: Upload via web browser
 
@@ -98,7 +168,7 @@ falls back to the base.
 If CrossPoint enables external RAM on your device, copy a `.ttf`, `.otf`, or
 `.ttc` file directly into `/fonts/` or `/.fonts/`. The filename without its
 extension becomes the family name. For example, `/fonts/Bookerly.ttf` appears as
-`Bookerly` in **Settings > Reader > Font Family**.
+`Bookerly` in the **Font** list under **Settings > Reader > Text Settings**.
 
 For a family with separate styles, put its files in one subfolder. The folder
 name becomes the family name. For example:
@@ -109,19 +179,32 @@ name becomes the family name. For example:
     /fonts/Bookerly/Bookerly-BoldItalic.ttf
 
 The reader selects regular, bold, italic, and bold italic faces from the font
-files. One regular file is enough; the reader derives missing styles. A `.cpfont`
+files. One regular file is enough; the reader derives missing styles. Bold text in
+a `.cpfont` without a bold style, or in a built-in font without one (such as the
+built-in Japanese characters), is drawn thicker (one pixel at normal size). A `.cpfont`
 file in the same family folder takes priority over TTF/OTF/TTC files, so keep
 the two formats in separate folders. If both font roots contain the same family
 name, the copy in `/.fonts/` takes priority.
+
+**Manage Fonts** shows a TTF/OTF family as installed when its name matches a
+downloadable `.cpfont` family, and does not offer an update for it.
 
 The dictionary panel falls back to the selected direct font at the panel's size
 for characters its built-in font lacks (IPA, rarer Latin), except in a CJK book,
 where the CJK companion font takes that place.
 
+A Japanese font without Latin letters, direct or `.cpfont`, draws the Japanese
+text of a Japanese book itself. Letters, digits and other characters it lacks come
+from a second font on the card that has both Japanese and Latin letters, such as
+NotoSansJP or NotoSerifJP. Install one of these beside it: without one, the letters
+come from the small built-in 12 pt set at every text size. A book in a Latin-script language is shown in the built-in
+Noto Serif when the selected font has no Latin letters.
+
 Direct fonts use the standard reader sizes: 12, 14, 16, and 18 pt. On devices
 with external RAM, the **Fonts** tab in File Transfer accepts `.ttf` and `.otf`
-uploads as well as `.cpfont` files. To remove a loose font file, delete that
-file from the SD card. The Fonts page can delete families stored in subfolders.
+uploads as well as `.cpfont` files. To remove a loose font file, delete it in
+**Manage Fonts** or from the SD card. The Fonts page can delete families stored
+in subfolders.
 
 ## Menu Fonts
 
@@ -135,7 +218,9 @@ appear in the picker.
 The selected font is used for menus, library titles, and other interface text.
 The reader uses the built-in font for any characters missing from the selected
 font. If neither font covers a character, the reader skips it. Choose
-**Default** to restore the built-in menu fonts. USB Drive uses built-in fonts.
+**Default** to restore the built-in menu fonts. Deleting the selected family,
+in **Manage Fonts** or on the Fonts page of File Transfer, sets **UI Font**
+back to **Default**. USB Drive uses built-in fonts.
 File Transfer switches to built-in fonts when the web server starts.
 
 ## Paired CJK fonts (Noto Sans / Noto Serif)
@@ -176,7 +261,8 @@ CrossPoint's built-in fallback-detection codepoints — see `kFallbackProbes` in
 script (`indic::SCRIPTS`). A script outside those gets no UI fallback even with
 the correct `.cpfont` sizes present.
 
-For `.cpfont` families, **Settings > Reader > Font Size** lists every size the family ships,
+For `.cpfont` families, **Size** in a text profile (**Settings > Reader > Text Settings**)
+lists every size the family ships,
 so a family built at 8,10,12,14,16,18 offers all six as reading sizes — the UI
 sizes are not hidden from the list. Reading at 8 pt is your call; if you would
 rather not see the small sizes there, convert two families (one with the UI
@@ -194,7 +280,8 @@ When converting your own CJK font, the reading sizes are enough:
 
 With **UI Font** set to **Default**:
 
-- Select a non-Latin-capable SD font under **Settings > Reader > Font Family**
+- Select a non-Latin-capable SD font as **Font** of a profile in
+  **Settings > Reader > Text Settings**
   (see [Installing Fonts](#installing-fonts) and the interval presets for
   `.cpfont` under [Converting Custom Fonts](#converting-custom-fonts)). That
   single selection drives both book content *and* size-matched fallback in
@@ -206,9 +293,9 @@ With **UI Font** set to **Default**:
   `三体 Vol.1` renders entirely in the SD font (including the Latin part). If
   that SD font is a `Mono` family, the Latin portion will appear half/full
   width.
-- If no SD font is selected (a built-in reading font is active), there is no
-  fallback and the UI again shows boxes for non-Latin text — pick an SD font
-  covering that script to restore it.
+- If a built-in reading font is active, Chinese and Japanese titles use an
+  installed font that has both that script and Latin letters. Korean and other
+  scripts show boxes until you select an SD font that covers them.
 
 ## Indic scripts
 
@@ -234,8 +321,8 @@ device:
 | Sinhala | Sinhala | `sinhala` | `NotoSansSinhala`, `NotoSerifSinhala` |
 
 - **Fonts.** The families above are on the font download page and already
-  carry shaping data and Latin letters. Select one under
-  **Settings > Reader > Font Family**.
+  carry shaping data and Latin letters. Select one as **Font** of a profile in
+  **Settings > Reader > Text Settings**.
 - **Language.** Text is shaped in the book's language (its `dc:language`), so
   fonts that draw a script differently per language get it right: Marathi and
   Nepali use their own Devanagari letterforms and digits.
@@ -337,7 +424,7 @@ To make `.cpfont` files for any device, convert your TrueType/OpenType fonts:
 | `vietnamese` | Vietnamese subset (ơ/ư and combining marks) |
 | `ipa-chars` | IPA Extensions + Spacing Modifier Letters (phonetic transcription) |
 | `punctuation` | General punctuation (U+2000–U+206F) |
-| `cjk` | CJK Unified Ideographs + Hiragana + Katakana + Fullwidth, plus kanbun marks ㆑, small katakana ㇰ, ㍉ ㎡, sesame dots ﹅﹆ and 𠮟 |
+| `cjk` | CJK Unified Ideographs + Hiragana + Katakana + Fullwidth, plus kanbun marks ㆑, small katakana ㇰ, enclosed ㈱ ㉑ ㋐, ㍉ ㎡, sesame dots ﹅﹆ and 𠮟 |
 | `hangul` | Korean Hangul syllables + Jamo + Compatibility Jamo |
 | `cherokee` | Cherokee (historic + supplement block) |
 | `tifinagh` | Tifinagh |

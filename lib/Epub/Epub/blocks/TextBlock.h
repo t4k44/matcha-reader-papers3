@@ -3,6 +3,7 @@
 #include <EpdFontFamily.h>
 #include <GfxRenderer.h>
 #include <HalStorage.h>
+#include <fontIds.h>
 
 #include <algorithm>
 #include <memory>
@@ -10,7 +11,6 @@
 #include <utility>
 #include <vector>
 
-#include "../../../../src/fontIds.h"
 #include "../RubyText.h"
 #include "Block.h"
 #include "BlockStyle.h"
@@ -72,10 +72,10 @@ class TextBlock final : public Block {
   // The enlarged `::first-letter` of a drop cap paragraph, carried by that paragraph's FIRST
   // line only (cp == 0 on every other line). The letter was removed from the text flow at
   // layout time and the lines beside it were laid out clear of its column, so this is purely
-  // what to draw and where: an integer magnification of the block font's own glyph, its ink
+  // what to draw and where: the block font's own glyph enlarged by a whole factor, its ink
   // box top at inkTop relative to the line's y.
   //
-  // Ten bytes on every TextBlock, drop cap or not (~300 B across a resident page's ~30 lines).
+  // Sixteen bytes on every TextBlock, drop cap or not (~500 B across a resident page's ~30 lines).
   // A side table keyed by block would cost more than that in nodes and lookups, and the arena
   // is per-WORD -- this is per-line data with no word to hang it on.
   //
@@ -97,6 +97,8 @@ class TextBlock final : public Block {
     int16_t inkTop = 0;
     uint8_t scale = 0;
     uint8_t style = 0;
+    // The letter and the paragraph's first word are one word ("T" + "HE"). Not so in "A man".
+    bool opensWord = false;
     [[nodiscard]] bool present() const { return cp != 0 && scale > 0; }
   };
 
@@ -106,19 +108,22 @@ class TextBlock final : public Block {
 
   // Ceiling on the glyph magnification, applied where the scale is CHOSEN and again where a
   // cached one is read back. A drop cap spans at most a few lines, so nothing legitimate comes
-  // near this; it exists so a corrupt cache byte cannot hand the block-replication loop a
-  // factor that paints over the page.
+  // near this; it exists so a corrupt cache byte cannot hand the glyph scaler a factor
+  // that paints over the page. drawCharUpscaled() rejects anything above it.
   static constexpr uint8_t MAX_DROP_CAP_SCALE = 16;
 
  private:
   struct RubyDrawInfo;
+  // Pixels the line's baseline drops so its tallest sized word fits under the line top.
+  int sizedWordDrop(const GfxRenderer& renderer, int fontId) const;
   void layoutRuby(const GfxRenderer& renderer, int fontId, int x, std::vector<RubyDrawInfo>& rubies) const;
   BlockStyle blockStyle;
   static constexpr uint16_t NO_DISPLAY = 0xFFFF;
   // Serialized flags byte.
   static constexpr uint8_t FLAG_FOCUS = 1;
-  static constexpr uint8_t FLAG_FONTS = 2;    // per-word font ids (inline font-size)
-  static constexpr uint8_t FLAG_DISPLAY = 4;  // upstream's bit 1; bit 1 was taken here
+  static constexpr uint8_t FLAG_FONTS = 2;         // per-word font ids (inline font-size)
+  static constexpr uint8_t FLAG_DISPLAY = 4;       // upstream's bit 1; bit 1 was taken here
+  static constexpr uint8_t FLAG_NO_GUIDELINE = 8;  // upstream's bit 2
 
   uint16_t numWords = 0;
   uint16_t paragraphStartWord = UINT16_MAX;  // Visual index of the paragraph's first logical word.
@@ -179,6 +184,7 @@ class TextBlock final : public Block {
   bool isEmpty() override { return numWords == 0; }
   bool valid() const { return isValid; }
   uint16_t wordCount() const { return numWords; }
+  bool startsParagraph() const { return paragraphStartWord != UINT16_MAX; }
   // NUL-terminated by construction; safe to pass to C APIs directly.
   const char* wordText(const uint16_t i) const { return textArr + textOffArr[i]; }
   // The form layout measured word i in (GfxRenderer::resolveForDisplay), or
@@ -259,23 +265,48 @@ class TextBlock final : public Block {
   uint8_t focusBoundary(const uint16_t i) const { return focusPresent ? focusBoundaryArr[i] : 0; }
   uint16_t focusSplitX(const uint16_t i) const { return focusPresent ? focusSplitXArr[i] : 0; }
   bool hasRuby() const;
-  // Pixels the line's baseline drops so its tallest sized word fits under the line top.
-  int sizedWordDrop(const GfxRenderer& renderer, int fontId) const;
-  // Where render() draws each word: its left edge, the top of its line box, and its font. For
-  // a caller that needs a line's glyph positions without drawing it (the word-lookup cursor).
+  // A line as render() draws it. suppressRuby as for render().
+  struct LinePlacement {
+    int fontId;    // the block's font
+    int ascender;  // of that font
+    int x;
+    int y;  // top of the line box its words stand in, below the ruby and the room for enlarged words
+  };
+  LinePlacement linePlacement(const GfxRenderer& renderer, int baseFontId, int x, int y, bool suppressRuby) const;
+  // Offset from the line top to its reading guideline; 0 for a line that has none: headings, tables, blank
+  // lines and white-on-black text.
+  int guidelineOffset(const GfxRenderer& renderer, int baseFontId, bool suppressRuby) const;
+  // Where render() draws a word, for callers that need its position without drawing the line.
   struct WordPlacement {
     int16_t x;
-    int16_t y;
+    int16_t y;  // LinePlacement::y
     int fontId;
+    uint16_t scale;  // WORD_SCALE_ONE = unscaled
+    int16_t top;     // y for the word's own size, which puts it on the line's baseline
   };
+  WordPlacement wordPlacement(const GfxRenderer& renderer, const LinePlacement& line, uint16_t i) const;
   void wordPlacements(const GfxRenderer& renderer, int baseFontId, int x, int y, bool suppressRuby,
                       std::vector<WordPlacement>& out) const;
+  // The width drawWord() covers.
+  int wordWidth(const GfxRenderer& renderer, const WordPlacement& at, uint16_t i) const;
+  // The word's text alone, as render() draws it: no ruby, no underline.
+  void drawWord(const GfxRenderer& renderer, const LinePlacement& line, const WordPlacement& at, uint16_t i,
+                bool black) const;
   // Room above the line for its ruby; `scale` is the ruby scale (see RubySize.h).
   int getRubyShift(int ascender, uint16_t scale) const { return hasRuby() ? ruby::part(ascender, scale) : 0; }
   const std::vector<std::string>& getRubyTexts() const { return rubyTexts; }
   std::vector<LinkSpan> takeLinkSpans() { return std::move(linkSpans); }
   void setDropCap(const DropCap& value) { dropCap = value; }
   const DropCap& getDropCap() const { return dropCap; }
+  // Whether the drop cap letter is the start of word i, which wordText(i) lacks.
+  bool dropCapOpensWord(const uint16_t i) const {
+    return dropCap.present() && dropCap.opensWord && wordStartsParagraph(i);
+  }
+  // The word that comes first in the book among those `counts` accepts, or -1. Words are stored in visual order, so
+  // in right-to-left text it is not word 0.
+  int firstWordInText(bool (*counts)(const char* text)) const;
+  // The drop cap with its opening mark, as it goes in front of word i, the first word of the line.
+  std::string dropCapTextBefore(uint16_t i) const;
 
   // suppressRuby: the per-book Furigana toggle. Kept as a render-time flag (not a layout one)
   // so flipping it needs no section rebuild -- the ruby strings stay in the block either way.
@@ -284,5 +315,5 @@ class TextBlock final : public Block {
   void render(const GfxRenderer& renderer, int baseFontId, int x, int y, bool suppressRuby = false) const;
   BlockType getType() override { return TEXT_BLOCK; }
   bool serialize(HalFile& file) const;
-  static std::unique_ptr<TextBlock> deserialize(HalFile& file);
+  static std::unique_ptr<TextBlock> deserialize(HalFile& file, bool* lowMemory = nullptr);
 };

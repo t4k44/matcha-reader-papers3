@@ -3,6 +3,8 @@
 #if CROSSPOINT_VECTOR_FONTS
 #include <FtFont.h>
 #endif
+#include <CardFiles.h>
+#include <DirListing.h>
 #include <HalStorage.h>
 #include <Logging.h>
 #include <Memory.h>
@@ -91,6 +93,21 @@ bool pathFits(const SdCardFontFamilyInfo& family, const SdCardFontFileInfo& file
   char path[SdCardFontFamilyInfo::PATH_BUFFER_SIZE];
   return family.filePath(file, path, sizeof(path));
 }
+
+// True if `filename` is the backup of an interrupted font update and the old font is back in place.
+bool restoreInterruptedReplace(const char* dirPath, const char* filename) {
+  static constexpr char BACKUP_EXT[] = ".bak";
+  static constexpr size_t BACKUP_EXT_LEN = sizeof(BACKUP_EXT) - 1;
+  const size_t nameLen = strlen(filename);
+  if (nameLen <= BACKUP_EXT_LEN || strcmp(filename + nameLen - BACKUP_EXT_LEN, BACKUP_EXT) != 0) return false;
+
+  std::string fontPath = std::string(dirPath) + "/";
+  fontPath.append(filename, nameLen - BACKUP_EXT_LEN);
+  if (!SdCardFontRegistry::isReplaceInterrupted(fontPath)) return false;
+  const bool restored = Storage.recoverWrittenFile(fontPath.c_str());
+  LOG_INF("SDREG", "Interrupted font update: %s %s", fontPath.c_str(), restored ? "restored" : "not restored");
+  return restored;
+}
 }  // namespace
 
 bool SdCardFontFamilyInfo::filePath(const SdCardFontFileInfo& file, char* out, const size_t outSize) const {
@@ -109,6 +126,65 @@ bool SdCardFontFamilyInfo::filePath(const SdCardFontFileInfo& file, char* out, c
 }
 
 // --- SdCardFontRegistry ---
+
+bool SdCardFontRegistry::isInFontRoot(const char* path) {
+  for (const char* root : {FONTS_DIR_HIDDEN, FONTS_DIR_VISIBLE}) {
+    const size_t len = strlen(root);
+    // FAT names ignore case.
+    if (strncasecmp(path, root, len) != 0 || path[len] != '/') continue;
+    const char* folderEnd = strchr(path + len + 1, '/');
+    return !folderEnd || !strchr(folderEnd + 1, '/');
+  }
+  return false;
+}
+
+bool SdCardFontRegistry::touchesFonts(const char* path) {
+  return strcasecmp(path, FONTS_DIR_HIDDEN) == 0 || strcasecmp(path, FONTS_DIR_VISIBLE) == 0 || isInFontRoot(path);
+}
+
+bool SdCardFontRegistry::isReplaceInterrupted(const std::string& fontPath) {
+  // Without the .part file, the .bak file is the user's own copy.
+  if (!Storage.exists((fontPath + ".bak").c_str()) || !Storage.exists((fontPath + ".part").c_str())) return false;
+  // On exFAT a rename creates the new name as an empty file first.
+  if (!Storage.exists(fontPath.c_str())) return true;
+  HalFile font = Storage.open(fontPath.c_str());
+  return font && font.size() == 0;
+}
+
+bool SdCardFontRegistry::prepareReplace(const std::string& fontPath) {
+  if (!isReplaceInterrupted(fontPath) || Storage.recoverWrittenFile(fontPath.c_str())) return true;
+  LOG_ERR("SDREG", "Could not restore font: %s", fontPath.c_str());
+  return false;
+}
+
+bool SdCardFontRegistry::replaceFont(const std::string& fontPath) {
+  const std::string part = fontPath + ".part";
+  const std::string backup = fontPath + ".bak";
+  // Storage.replaceFile() uses this name. A file there that is not from an interrupted replace is the user's.
+  std::string kept;
+  const bool installed = Storage.exists(fontPath.c_str());
+  if (installed && Storage.exists(backup.c_str()) && !isReplaceInterrupted(fontPath)) {
+    kept = cardfiles::freeNameBeside(backup, "kept");
+    if (kept.empty() || !Storage.rename(backup.c_str(), kept.c_str())) {
+      LOG_ERR("SDREG", "Failed to set aside: %s", backup.c_str());
+      Storage.remove(part.c_str());
+      return false;
+    }
+  }
+  // Without an installed font there is nothing to replace, and a .bak file stays what it is.
+  const bool replaced =
+      installed ? Storage.replaceFile(part.c_str(), fontPath.c_str()) : Storage.rename(part.c_str(), fontPath.c_str());
+  const bool stuck = Storage.exists(backup.c_str());
+  if (!replaced) {
+    LOG_ERR("SDREG", "Font replace failed: %s", fontPath.c_str());
+    // The installed font can be stuck as .bak: the font scan restores it if the .part file is there too.
+    if (!stuck) Storage.remove(part.c_str());
+  }
+  if (!kept.empty() && (stuck || !Storage.rename(kept.c_str(), backup.c_str()))) {
+    LOG_ERR("SDREG", "%s is now %s", backup.c_str(), kept.c_str());
+  }
+  return replaced;
+}
 
 bool SdCardFontRegistry::parseFilename(const char* filename, uint8_t& size, uint8_t& style) {
   // V4 naming: <name>_<size>.cpfont (e.g. Bookerly-SD_14.cpfont)
@@ -393,6 +469,14 @@ void SdCardFontRegistry::scanDirectory(const char* dirPath, SdCardFontFamilyInfo
     // Skip macOS resource fork files (._*) and other hidden files
     if (nameBuffer[0] == '.' || nameBuffer[0] == '_') continue;
 
+    if (restoreInterruptedReplace(dirPath, nameBuffer)) {
+      // The restore changed the folder: list it again.
+      cpfontFiles.clear();
+      vectorFiles.clear();
+      dir.rewindDirectory();
+      continue;
+    }
+
     uint8_t size, style;
     if (parseFilename(nameBuffer, size, style)) {
       // .cpfont: reject duplicate (pointSize, style) — style is always 0 in v4,
@@ -440,6 +524,10 @@ void SdCardFontRegistry::scanDirectory(const char* dirPath, SdCardFontFamilyInfo
       vectorFiles.push_back(std::move(info));
     }
 #endif
+  }
+  if (listingCutShort(dir)) {
+    LOG_ERR("SDREG", "Listing of %s cut short", dirPath);
+    scanCutShort_ = true;
   }
 
   if (!cpfontFiles.empty()) {
@@ -516,12 +604,17 @@ void SdCardFontRegistry::scanRoot(const char* rootPath) {
                 static_cast<int>(families_.back().files.size()), rootPath);
       }
     } else {
-#if CROSSPOINT_VECTOR_FONTS
-      // Loose TrueType/OpenType file directly under the root (e.g.
-      // /fonts/Bookerly.ttf). Rendered at any size via the FreeInkFont engine.
       entry.getName(nameBuffer, sizeof(nameBuffer));
       entry.close();
       if (nameBuffer[0] == '.' || nameBuffer[0] == '_') continue;
+      if (restoreInterruptedReplace(rootPath, nameBuffer)) {
+        // The restore changed the folder: list it again. Families already found are skipped by name.
+        root.rewindDirectory();
+        continue;
+      }
+#if CROSSPOINT_VECTOR_FONTS
+      // Loose TrueType/OpenType file directly under the root (e.g.
+      // /fonts/Bookerly.ttf). Rendered at any size via the FreeInkFont engine.
       size_t baseLen = 0;
       if (!parseVectorFontName(nameBuffer, baseLen)) continue;
 
@@ -563,6 +656,10 @@ void SdCardFontRegistry::scanRoot(const char* rootPath) {
 #endif  // CROSSPOINT_VECTOR_FONTS — loose .ttf/.otf files are ignored without the engine
     }
   }
+  if (listingCutShort(root)) {
+    LOG_ERR("SDREG", "Listing of %s cut short", rootPath);
+    scanCutShort_ = true;
+  }
 }
 
 #if CROSSPOINT_VECTOR_FONTS
@@ -571,6 +668,7 @@ bool SdCardFontRegistry::discover(SavedFamilies* saved) {
 bool SdCardFontRegistry::discover() {
 #endif
   families_.clear();
+  scanCutShort_ = false;
 #if CROSSPOINT_VECTOR_FONTS
   if (saved) saved->readerUnavailable = saved->uiUnavailable = false;
   if (++scanGeneration_ == 0) ++scanGeneration_;  // Zero means no shareable sources.
@@ -614,6 +712,10 @@ bool SdCardFontRegistry::discover() {
   shrinkToFit(families_);  // the list is read-only until the next scan
 #if CROSSPOINT_VECTOR_FONTS
   if (saved) {
+    if (scanCutShort_) {
+      saved->readerUnavailable = saved->readerUnavailable || !saved->reader.empty();
+      saved->uiUnavailable = saved->uiUnavailable || !saved->ui.empty();
+    }
     if (saved->readerUnavailable && findFamily(saved->reader)) saved->readerUnavailable = false;
     if (saved->uiUnavailable && findFamily(saved->ui)) saved->uiUnavailable = false;
   }

@@ -15,6 +15,7 @@ enum class BidiBaseDir : signed char { AUTO = -1, LTR = 0, RTL = 1 };
 
 enum Color : uint8_t { Clear = 0x00, White = 0x01, LightGray = 0x05, DarkGray = 0x0A, Black = 0x10 };
 
+// Fixture metrics: every glyph is 8 px wide plus the letter spacing, a space is 4 px, kerning is zero.
 class GfxRenderer {
  public:
   enum class TextMeasureMode { Layout, Rendered };
@@ -38,12 +39,13 @@ class GfxRenderer {
     bool identity() const { return true; }
   };
   bool isVectorFont(int) const { return false; }
+  // Whether the font draws Greek letters; every other codepoint is covered.
+  bool greekFont = true;
+  bool ownFaceHasCodepoint(int, uint32_t cp, EpdFontFamily::Style = EpdFontFamily::REGULAR) const {
+    return greekFont || cp < 0x370 || cp > 0x3FF;
+  }
   FaceScale faceScaleFor(int) const { return {}; }
   uint16_t rubyScale() const { return 128; }
-  // Fixture metrics: every glyph is 8 px wide, a space is 4 px, kerning is zero.
-  static int trackingBetween(uint32_t left, uint32_t right, int8_t tracking) {
-    return left == 0 || left == ' ' || right == ' ' ? 0 : tracking;
-  }
   // Active gray strip band as a logical rectangle [x0, x1) x [y0, y1). Unset, it matches
   // everything, as the real renderer does outside strip mode.
   struct StripBand {
@@ -56,7 +58,12 @@ class GfxRenderer {
   bool isFontCacheScanning() const { return false; }
   void drawLine(int, int, int, int, int, bool) const {}
   // Filled panel backgrounds (PageBox with filled=true); drawing is not what these tests assert.
-  void fillRect(int, int, int, int, bool) const {}
+  struct RectFill {
+    int x, y, width, height;
+    bool operator==(const RectFill&) const = default;
+  };
+  mutable std::vector<RectFill> rectFills;
+  void fillRect(int x, int y, int width, int height, bool = true) const { rectFills.push_back({x, y, width, height}); }
   void fillRectDither(int, int, int, int, Color) const {}
   // Signatures mirror the real renderer, trailing defaults included: TextBlock::render() calls
   // these with and without letterSpacing, and the scaled variants carry the fork's per-word
@@ -90,8 +97,8 @@ class GfxRenderer {
   }
   int getTextWidthScaled(int font, const char* text, uint16_t scale,
                          EpdFontFamily::Style style = EpdFontFamily::REGULAR,
-                         BidiUtils::BidiBaseDir = BidiUtils::BidiBaseDir::AUTO, int8_t = 0) const {
-    return getTextAdvanceX(font, text, style) * scale / 256;
+                         BidiUtils::BidiBaseDir = BidiUtils::BidiBaseDir::AUTO, int8_t tracking = 0) const {
+    return getTextAdvanceX(font, text, style, tracking) * scale / 256;
   }
   int getScreenWidth() const { return 480; }
   int getScreenHeight() const { return 800; }
@@ -109,13 +116,13 @@ class GfxRenderer {
   // the built-in faces whose advanceY is smaller than their own ink.
   int getFontInkHeight(int) const { return 18; }
   int getSpaceWidth(int, EpdFontFamily::Style, int8_t = 0) const { return 4; }
-  int getTextAdvanceX(int, const char* text, EpdFontFamily::Style style, int8_t = 0) const {
+  int getTextAdvanceX(int, const char* text, EpdFontFamily::Style style, int8_t tracking = 0) const {
     // Per CHARACTER, not per byte: the real renderer advances once per glyph, so counting bytes
     // would measure any non-ASCII text (an em dash, a guillemet) two or three times too wide.
     int width = 0;
     for (const char* p = text; *p != '\0'; ++p) {
       if ((static_cast<unsigned char>(*p) & 0xC0) != 0x80) {  // skip continuation bytes
-        width += (style & EpdFontFamily::BOLD) ? boldGlyphAdvance : 8;
+        width += ((style & EpdFontFamily::BOLD) ? boldGlyphAdvance : 8) + tracking;
       }
     }
     return width;
@@ -127,15 +134,9 @@ class GfxRenderer {
     (void)mode;
     return getTextAdvanceX(font, text.display ? text.display : text.text, style, tracking);
   }
-  // The delta the real renderer reports between two glyphs. The stub has no kerning pairs, so
-  // tracking (CSS letter-spacing plus the reader's character-spacing setting, which callers
-  // combine into this one value) is the whole of it -- returning 0 regardless left every
-  // spacing test measuring untracked text.
-  int getKerning(int, uint32_t, uint32_t, EpdFontFamily::Style, const int8_t letterSpacing = 0) const {
-    return letterSpacing;
-  }
+  int getKerning(int, uint32_t, uint32_t, EpdFontFamily::Style) const { return 0; }
   int getSpaceAdvance(int, uint32_t, uint32_t, EpdFontFamily::Style, int8_t = 0) const { return 4; }
-  bool isSdCardFont(int) const { return false; }
+  bool measuresFromSdTable(int) const { return false; }
   void ensureSdCardFontReady(int, const char*, uint8_t = 0x0F) const {}
   // Packed variant: ParsedText hands the layout path whole WordStore chunks rather than
   // per-word strings, so the stub has to accept that shape too.

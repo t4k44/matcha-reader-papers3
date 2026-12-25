@@ -19,6 +19,7 @@ class Page;
 #include "DictionaryDefinitionActivity.h"
 #include "JapaneseLookup.h"
 #include "JapaneseNestedLookup.h"
+#include "LookupSections.h"
 #include "WordSelectionScan.h"
 #include "activities/Activity.h"
 #include "clippings/LookupClipHandles.h"
@@ -90,6 +91,14 @@ class EpubReaderWordLookupActivity final : public Activity {
                                         const std::string& lookupContext = "",
                                         const WordSelectContext& selectContext = {},
                                         const WordSelectionScan::LineGeometry* geometry = nullptr);
+  // Plain UTF-8 text without page geometry: the speech bubbles of a manga view, one paragraph per
+  // bubble (see WordSelectionScan::initFromUtf8Text). Opens straight into the definition. The scan
+  // cache is keyed by (pageIndex, panelIndex). targetGlyph: a character of the text (codepoint
+  // index, line breaks not counted) that a hold or the word frame picked; the lookup opens on the
+  // word covering it, or the nearest word. -1 opens on the remembered or the first word.
+  explicit EpubReaderWordLookupActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, const std::string& text,
+                                        std::string scanCachePath, uint16_t pageIndex, uint16_t panelIndex,
+                                        int targetGlyph = -1);
 
   // What a saved sentence-mining card needs from the reader; see sentencemining::BookContext.
   using MiningContext = sentencemining::BookContext;
@@ -140,9 +149,6 @@ class EpubReaderWordLookupActivity final : public Activity {
   // after a font-cache reclaim. Reported as low memory instead of "no match", which would be a
   // false statement about the word.
   bool lowMemoryResult = false;
-  // Set when a lookup was actually defeated by the heap. Gates the pre-emptive font release in
-  // performLookup(), so the reload it causes is paid only after a real failure.
-  bool lastLookupHeapLimited = false;
   // Font memory for this session: the release at open, before scan slices and after a dropped read.
   japanese_lookup::HeapCare heapCare;
   bool selectPageDrawn = false;
@@ -269,6 +275,8 @@ class EpubReaderWordLookupActivity final : public Activity {
   void enterDefinition();
   void returnToSelect();
   bool handleSelectInput();
+  // Definition view before its panel is up. False when the activity finished or opened the panel.
+  bool handleWaitingInput();
   void moveSelection(int delta);
   void jumpColumn(int direction);
   // Index math for a reading-order step, WITHOUT the dictionary read moveCursor() does. Returns
@@ -304,6 +312,14 @@ class EpubReaderWordLookupActivity final : public Activity {
   size_t openAimGlyph = SIZE_MAX;  // glyph under the opening hold the scan was aimed at
 
   int cursorIndex = 0;
+  // The text constructor's picked character, until the cursor moves; -1 = none.
+  int targetGlyph = -1;
+  // Selectable word covering `glyph`, else the one whose span is nearest; -1 when the text has
+  // none. Scans ahead as far as needed first.
+  int selectableForGlyph(size_t glyph);
+  // A word's own grammar entry is shown beside its vocab entry: on a page of its own, or in one
+  // text for the word the reader picked. Stepping through words in one text shows one entry each.
+  bool keepsWordGrammar() const { return pagedDefinition() || targetGlyph >= 0; }
 
   bool hasResult = false;
   // Which dictionary the shown entry came from, for the panel footer. A literal, not a tr()
@@ -312,9 +328,6 @@ class EpubReaderWordLookupActivity final : public Activity {
   const char* resultSource = nullptr;
   uint8_t resultDict = 0;  // DictIndex::DICT_* slot the entry came from (0 = none)
   std::string resultDictionaryLabel;
-  const char* dictionaryLabel() const {
-    return resultDictionaryLabel.empty() ? resultSource : resultDictionaryLabel.c_str();
-  }
   std::string resultHeadword;
   std::string resultDefinition;
   std::string resultReading;
@@ -335,25 +348,11 @@ class EpubReaderWordLookupActivity final : public Activity {
   // dictionaries put between entries, each piece keeping the attribution line it ended with as
   // its footer label. Left/Right walk these; the word cursor does not move from the definition
   // view here, which is what horizontal and manga use those buttons for.
-  std::vector<std::string> sectionText;
-  std::vector<std::string> sectionLabel;
-  std::vector<std::string> sectionReading;
-  std::vector<std::string> sectionFurigana;
-  std::vector<std::string> sectionGrammar;
-  // Which Japanese index answered each piece: several can answer one lookup, so the panel names
-  // it. StrId rather than a string: these are UI words, not the dictionaries' own titles.
-  std::vector<StrId> sectionKind;
-  // Headword to show for a piece when it is not the word that was looked up: the grammar index
-  // answers with a pattern of its own (なんて for a lookup of なんて言う), and naming it in the
-  // panel header is clearer than repeating the surface word above an entry about the pattern.
-  std::vector<std::string> sectionHead;
+  std::vector<LookupSection> sections;
   // Headword of the dictionary entries kept under a book-annotated name (東京 of 東京太郎).
   std::string retainedPrefixHead;
   int currentSection = 0;
-  // appendDict != 0: resultDefinition holds one further entry from that dictionary; its pages go
-  // after the existing ones instead of replacing them.
-  void splitDefinitionIntoSections(uint8_t appendDict = 0);
-  int scrollOffset = 0;  // lines scrolled within current entry
+  void splitDefinitionIntoSections();
 
   // With word geometry the entry shows one page per source; without it, one text through which
   // reading on moves to the page's next word.
@@ -433,15 +432,10 @@ class EpubReaderWordLookupActivity final : public Activity {
   void appendSelectionEntry(DictEntry&& entry, size_t textOffset, size_t matchBytes);
   void countSelectionWord(size_t firstNew);
   std::string selectionMiningSentence(size_t section) const;
-  // While the walk runs, one page past the last entry says more is coming. It holds no section:
-  // the section vectors only ever hold entries.
-  bool loadingPageShown() const { return selectionWalk == SelectionWalk::Running && !sectionText.empty(); }
-  bool onLoadingPage() const { return loadingPageShown() && currentSection >= static_cast<int>(sectionText.size()); }
   std::atomic<bool> noMatchPopupPending{false};
   size_t currentAllGlyphIndex() const;
   std::string buildLookupText() const;
 
-  bool initialRenderDone = false;
   int fastRefreshCount = 0;
   static constexpr int kFullRefreshInterval = 10;
 };

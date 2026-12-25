@@ -94,13 +94,24 @@ Response:
 ]
 ```
 
+A listing the device cannot finish (low memory, a folder that does not open)
+ends without the closing `]`. Treat a reply that does not parse as a failed
+request, not as an empty folder.
+
+Without enough memory to start the reply, the device answers
+`503 {"error":"out of memory"}`. The settings, fonts, OPDS, Wi-Fi and reading
+stats lists do the same.
+
 Hidden dotfiles are omitted unless the device setting `showHiddenFiles` is
 enabled. `System Volume Information` and `XTCache` are always hidden and
-protected. Everything else the listing shows can be deleted.
+protected, in any letter case. Everything else the listing shows can be deleted.
 
 The saved-credential stores (`/.crosspoint/wifi.json`, `opds.json`,
 `koreader.json`) can never be downloaded, uploaded, renamed, moved, deleted or
-written by a plugin over the network, however the path is spelled.
+written by a plugin over the network, however the path is spelled. The same goes for
+`gemini.key.tmp` and `gemini.key.bak` in `/.system` or `/system`, which an interrupted
+save of the Gemini key can leave. The `/system` folder itself can still be renamed or
+deleted.
 
 ### `GET /download`
 
@@ -147,6 +158,8 @@ Notes:
   request fails with `400` "File already exists: <name>".
 - With `overwrite`, the upload is written to `<name>.part` and replaces the
   existing file only when it is complete, so a failed upload keeps the old file.
+  While it is replaced, the old file has another name, for example
+  `Book.replaced.epub`. A font in `/fonts` or `/.fonts` uses `<name>.bak`.
   The card needs free space for both copies while the upload runs. A file
   already named `<name>.part` is replaced. If a folder has the name, the
   request fails with `400` "A folder with this name already exists: <name>".
@@ -174,7 +187,7 @@ Form parameters:
 
 ### `POST /rename`
 
-Renames a file.
+Renames a file or folder.
 
 ```bash
 curl -X POST -d "path=/Books/old.epub&name=new.epub" http://matcha.local/rename
@@ -184,11 +197,14 @@ Form parameters:
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
-| `path` | Yes | Existing file path |
-| `name` | Yes | New file name, not a path |
+| `path` | Yes | Existing file or folder path |
+| `name` | Yes | New name, not a path |
 
-Only files can be renamed through this endpoint. The old EPUB cache path is
-cleared before the rename.
+The reading position, bookmarks and clippings of a book, or of every book in a
+renamed folder, stay with it. A new name that differs only in letter case works.
+If another file or folder has the name, the request fails with `409`. If
+another book there uses the same stored state (`Book.txt` beside `Book.epub`
+shares its bookmarks), it fails with `500` and nothing changes.
 
 ### `POST /move`
 
@@ -205,8 +221,9 @@ Form parameters:
 | `path` | Yes | Existing file path |
 | `dest` | Yes | Existing destination folder |
 
-Only files can be moved through this endpoint. The old EPUB cache path is
-cleared before the move.
+Only files can be moved through this endpoint. The reading position, bookmarks
+and clippings of a book stay with it. If the folder already has an item with
+that name, the request fails with `409`.
 
 ### `POST /delete`
 
@@ -281,7 +298,8 @@ Types:
 | `value` | `value`, `min`, `max`, `step` |
 | `string` | `value` |
 
-The font-family setting includes SD-card font families when they are installed.
+The font-family setting includes SD-card font families when they are installed. On boards with PSRAM its last
+option is Book Font, the book's own fonts.
 
 ### `POST /api/settings`
 
@@ -299,6 +317,12 @@ Successful response:
 ```text
 Applied 2 setting(s)
 ```
+
+If the settings cannot be written to the SD card, the request fails with `500`.
+A changed device or sync account setting is then in use, but it is lost when the
+device restarts. The translation key, model and custom language keep their old
+value. The OPDS requests below answer the same way: the change is in use until
+the device restarts.
 
 ## Font Management API
 
@@ -344,7 +368,15 @@ curl -X POST \
 
 The handler validates the family name, filename extension, and magic bytes
 (`CPFONT`, or a TrueType/OpenType header for `.ttf`/`.otf`) before accepting the
-file.
+file. An installed file with the same name in that family is replaced only after
+the whole new file is on the card; a failed upload leaves it as it was. The card
+needs free space for both copies while the upload runs.
+
+A failed upload answers `400` with the reason, for example:
+
+```json
+{"error":"Could not write to the SD card. It may be full."}
+```
 
 Successful response:
 
@@ -529,7 +561,33 @@ OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, MKCOL, MOVE, COPY, LOCK, UNLOCK
 Notes:
 
 - `PUT` writes to a temporary `.davtmp` file first, then renames it into place.
-- Protected paths are rejected.
+  A font in `/fonts` goes to `<name>.part` instead, as in the web
+  font upload, so the font scan can restore the old font after a power loss.
+- `PUT` accepts a body with `Content-Length` or `Transfer-Encoding: chunked`.
+  It answers `411` when both headers are missing, `400` when both are sent or
+  the chunked body is incomplete, and `501` for another transfer encoding. The
+  file on the card does not change then.
+- `MOVE` keeps the reading position, bookmarks and clippings of a book, or of
+  every book in a moved folder.
+- `COPY` writes to the same temporary file as `PUT`. It copies files, not
+  folders.
+- A file that a `PUT`, `MOVE` or `COPY` replaces waits next to the new one as
+  `<name>.replaced.<ext>` until the new file is in place. If the request fails,
+  the old file stays. The card needs free space for both copies while a `PUT` or
+  `COPY` runs.
+- A `MOVE` that changes only the letter case of a name renames the file or
+  folder. A `COPY` that does so answers `403`, because the card ignores letter
+  case and both names mean the same file.
+- A `MOVE` or `COPY` onto an existing folder answers `409`, and a `MOVE` of a
+  folder into itself `403`.
+- **Back** on the device ends a running `PUT` and leaves File Transfer. The
+  connection closes and the file on the card does not change.
+- Names that start with a dot, `System Volume Information`, `XTCache` and the
+  credential stores are rejected with `403`.
+- A `+` in a path is a plus sign. Links in a `PROPFIND` reply encode it as `%2B`.
+- A `PROPFIND` listing the device cannot finish (low memory) ends without
+  `</D:multistatus>`. If the root does not open, `PROPFIND /` with depth 1
+  returns `500`.
 - `LOCK` and `UNLOCK` are accepted for client compatibility only. The server
   does not implement full WebDAV Class 2 locking semantics such as persistent
   locks or lock discovery.

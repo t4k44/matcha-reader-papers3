@@ -7,12 +7,13 @@
 #include <MemoryManager.h>
 #include <Serialization.h>
 #include <Utf8.h>
+#include <fontIds.h>
 
 #include <cstring>
 #include <string_view>
 
-#include "../../../../src/fontIds.h"
 #include "../CjkBreaks.h"
+#include "../PageReadHeap.h"
 
 size_t TextBlock::arenaSize(const uint16_t wordCount, const bool hasFocus, const bool hasFonts,
                             const uint16_t textBytes, const bool hasDisplay, const uint16_t displayBytes) {
@@ -201,6 +202,24 @@ TextBlock::TextBlock(const std::vector<std::string>& words, const std::vector<in
   }
 }
 
+int TextBlock::firstWordInText(bool (*const counts)(const char* text)) const {
+  int first = -1;
+  for (uint16_t i = 0; i < numWords; i++) {
+    if (!counts(wordText(i))) continue;
+    if (first < 0 || sourceRanges[i].start < sourceRanges[first].start) first = i;
+  }
+  return first;
+}
+
+std::string TextBlock::dropCapTextBefore(const uint16_t i) const {
+  std::string text;
+  if (!dropCap.present()) return text;
+  if (dropCap.prefixCp != 0) utf8AppendCodepoint(dropCap.prefixCp, text);
+  utf8AppendCodepoint(dropCap.cp, text);
+  if (!dropCapOpensWord(i)) text += ' ';
+  return text;
+}
+
 bool TextBlock::hasRuby() const {
   for (const auto& rt : rubyTexts) {
     if (!rt.empty()) return true;
@@ -307,21 +326,144 @@ int TextBlock::sizedWordDrop(const GfxRenderer& renderer, const int fontId) cons
   return tallest - ascender;
 }
 
+TextBlock::LinePlacement TextBlock::linePlacement(const GfxRenderer& renderer, const int baseFontId, const int x,
+                                                  const int y, const bool suppressRuby) const {
+  // Same resolution ParsedText::layoutAndExtractLines() used to position these words: the
+  // per-word x offsets in the arena are only valid for THIS font.
+  const int fontId = blockStyle.resolveFontId(baseFontId);
+  const int ascender = renderer.getFontAscenderSize(fontId);
+  // The shift makes room ABOVE the words for the annotation, and the layout reserved exactly
+  // this much in the line's height. When the annotation is suppressed the layout reserves
+  // nothing (see ChapterHtmlSlimParser::addLineToPage), so shifting here would push the words
+  // out of their own line box and into the one below.
+  const int rubyShift = suppressRuby ? 0 : getRubyShift(ascender, ruby::horizontalScale(renderer, fontId));
+  return {fontId, ascender, x, y + rubyShift + sizedWordDrop(renderer, fontId)};
+}
+
+int TextBlock::guidelineOffset(const GfxRenderer& renderer, const int baseFontId, const bool suppressRuby) const {
+  const auto isBlank = [this] {
+    for (uint16_t i = 0; i < numWords; ++i) {
+      const auto* cursor = reinterpret_cast<const unsigned char*>(wordText(i));
+      while (const uint32_t cp = utf8NextCodepoint(&cursor)) {
+        // U+3000 is the ideographic space; U+2000-U+200A are the en, em and thinner spaces.
+        if (cp != ' ' && cp != 0x3000 && (cp < 0x2000 || cp > 0x200A)) return false;
+      }
+    }
+    return true;
+  };
+  if (blockStyle.noGuideline || blockStyle.isInverted() || isBlank()) return 0;
+  const LinePlacement line = linePlacement(renderer, baseFontId, 0, 0, suppressRuby);
+  // A quarter em below the baseline clears most descenders and, except at tight spacing, the next line's letters.
+  return line.y + line.ascender + renderer.getLineHeight(line.fontId, 0.25f);
+}
+
+TextBlock::WordPlacement TextBlock::wordPlacement(const GfxRenderer& renderer, const LinePlacement& line,
+                                                  const uint16_t i) const {
+  // Inline font-size override: this word was MEASURED with its own font (see
+  // ParsedText::calculateWordWidths), so it must draw with the same one.
+  const int32_t wordFontOverride = wordFont(i);
+  const int wordFontId = wordFontOverride != 0 ? wordFontOverride : line.fontId;
+  const uint16_t scale = wordFontScale(i);
+  int top = line.y;
+  // drawTextScaled treats y as the top of a line box drawn ENTIRELY at `scale`, so it puts the
+  // baseline at y + ascender*scale. That holds for the dictionary popup, which scales whole
+  // paragraphs and scales their line advance to match. Here the line box is the block's own
+  // height and only this word is scaled, so that baseline is wrong in both directions: an
+  // enlarged word (a lettrine) sinks a full extra ascender and overlaps the line below, and a
+  // shrunk one (a small-caps run) floats above its neighbours. Shift back onto the line's
+  // baseline so a scaled word sits on the same one as the text around it.
+  // Rounds the way GfxRenderer's own scaleSigned does, so the shift cancels its offset exactly.
+  if (scale != WORD_SCALE_ONE) {
+    top += line.ascender - static_cast<int>((line.ascender * scale + 128) / WORD_SCALE_ONE);
+  }
+  // A word in another loaded size: drawText puts its baseline at its own ascender, so the same
+  // correction lands it on the line's baseline.
+  if (wordFontId != line.fontId) top += line.ascender - renderer.getFontAscenderSize(wordFontId);
+  return {static_cast<int16_t>(xposArr[i] + line.x), static_cast<int16_t>(line.y), wordFontId, scale,
+          static_cast<int16_t>(top)};
+}
+
 void TextBlock::wordPlacements(const GfxRenderer& renderer, const int baseFontId, const int x, const int y,
                                const bool suppressRuby, std::vector<WordPlacement>& out) const {
   out.clear();
   if (!isValid) return;
-  const int fontId = blockStyle.resolveFontId(baseFontId);
-  const int wordY =
-      y +
-      (suppressRuby ? 0 : getRubyShift(renderer.getFontAscenderSize(fontId), ruby::horizontalScale(renderer, fontId))) +
-      sizedWordDrop(renderer, fontId);
+  const LinePlacement line = linePlacement(renderer, baseFontId, x, y, suppressRuby);
   out.reserve(numWords);
-  for (uint16_t i = 0; i < numWords; i++) {
-    const int32_t wordFontOverride = wordFont(i);
-    const int wordFontId = wordFontOverride != 0 ? wordFontOverride : fontId;
-    const int wordX = xposArr[i] + x;
-    out.push_back({static_cast<int16_t>(wordX), static_cast<int16_t>(wordY), wordFontId});
+  for (uint16_t i = 0; i < numWords; i++) out.push_back(wordPlacement(renderer, line, i));
+}
+
+int TextBlock::wordWidth(const GfxRenderer& renderer, const WordPlacement& at, const uint16_t i) const {
+  const auto style = static_cast<EpdFontFamily::Style>(wordStyle(i) & ~EpdFontFamily::UNDERLINE);
+  const char* word = wordText(i);
+  int prefixWidth = 0;
+  if (const uint8_t boundary = focusBoundary(i); boundary > 0 && !BidiUtils::startsWithRtl(word)) {
+    // The bold prefix ends where the rest of the word is drawn.
+    prefixWidth = focusSplitXArr[i];
+    word += std::min<uint16_t>(boundary, wordTextLen(i));
+  }
+  if (at.scale != WORD_SCALE_ONE) {
+    return prefixWidth + renderer.getTextWidthScaled(at.fontId, word, at.scale, style, BidiUtils::BidiBaseDir::AUTO,
+                                                     blockStyle.letterSpacing);
+  }
+  // A stored display form (a shaped complex-script word) is measured as is, any other word as
+  // plain text, which includes the face's own scale.
+  if (const GfxRenderer::LaidOutText text = laidOutWord(i); text.display != nullptr) {
+    return renderer.getTextAdvanceX(at.fontId, text, style, blockStyle.letterSpacing);
+  }
+  return prefixWidth + renderer.getTextAdvanceX(at.fontId, word, style, blockStyle.letterSpacing);
+}
+
+namespace {
+// SUP/SUB shift the baseline passed to drawText; the glyph is also scaled 50% inside
+// drawText, so these offsets are chosen relative to the full-size ascender:
+//   SUP: raise by 40% of ascender — sits clearly above the cap-height
+//   SUB: lower by 25% of ascender — descends below baseline without clashing with ascenders below
+int scriptShift(const EpdFontFamily::Style style, const int ascender) {
+  if (EpdFontFamily::isSup(style)) return -(ascender * 2 / 5);
+  if (EpdFontFamily::isSub(style)) return ascender / 4;
+  return 0;
+}
+}  // namespace
+
+void TextBlock::drawWord(const GfxRenderer& renderer, const LinePlacement& line, const WordPlacement& at,
+                         const uint16_t i, const bool black) const {
+  const char* word = wordText(i);
+  const EpdFontFamily::Style style = wordStyle(i);
+  const auto baseDir =
+      static_cast<BidiUtils::BidiBaseDir>(BidiUtils::detectParagraphLevel(word, blockStyle.isRtl ? 1 : 0));
+  const int y = at.top + scriptShift(style, line.ascender);
+
+  const uint8_t boundary = focusBoundary(i);
+  if (boundary > 0) {
+    // Place the logical prefix on the right for RTL words. Each run is reordered by drawText.
+    // The bold prefix is bounded to 9 codepoints by the clamp on targetBoldChars in
+    // ParsedText::addWord; 9 UTF-8 codepoints occupy at most 9 * 4 = 36 bytes, +1 for null = 37.
+    // The split offset is computed at cache-creation time to avoid font metric lookups at render time.
+    static constexpr size_t MAX_FOCUS_PREFIX_BYTES = 9 * 4 + 1;
+    char boldBuf[40];
+    static_assert(sizeof(boldBuf) >= MAX_FOCUS_PREFIX_BYTES,
+                  "boldBuf too small for max focus prefix (9 codepoints * 4 UTF-8 bytes + null)");
+    const auto boldStyle = static_cast<EpdFontFamily::Style>(style | EpdFontFamily::BOLD);
+    const size_t boldLen =
+        std::min<size_t>({static_cast<size_t>(boundary), static_cast<size_t>(wordTextLen(i)), sizeof(boldBuf) - 1});
+    memcpy(boldBuf, word, boldLen);
+    boldBuf[boldLen] = '\0';
+    // Numeric runs keep LTR order even inside an RTL paragraph. Match layout.
+    const bool rtl = BidiUtils::startsWithRtl(word);
+    const int prefixX = at.x + (rtl ? focusSplitXArr[i] : 0);
+    const int suffixX = at.x + (rtl ? 0 : focusSplitXArr[i]);
+    renderer.drawTextScaled(at.fontId, prefixX, y, boldBuf, at.scale, black, boldStyle, baseDir,
+                            blockStyle.letterSpacing);
+    renderer.drawTextScaled(at.fontId, suffixX, y, word + boldLen, at.scale, black, style, baseDir,
+                            blockStyle.letterSpacing);
+    return;
+  }
+  const GfxRenderer::LaidOutText laidOut = laidOutWord(i);
+  if (laidOut.display != nullptr && at.scale == WORD_SCALE_ONE) {
+    // A complex-script word draws the form layout measured, without shaping it again.
+    renderer.drawText(at.fontId, at.x, y, laidOut, black, style, baseDir, blockStyle.letterSpacing);
+  } else {
+    renderer.drawTextScaled(at.fontId, at.x, y, word, at.scale, black, style, baseDir, blockStyle.letterSpacing);
   }
 }
 
@@ -406,85 +548,19 @@ void TextBlock::render(const GfxRenderer& renderer, const int baseFontId, const 
     }
   };
 
-  // Loop-invariant: hoisted out of the word loop so rubyTexts is scanned once,
-  // not once per word.
-  //
-  // The shift makes room ABOVE the words for the annotation, and the layout reserved exactly
-  // this much in the line's height. When the annotation is suppressed the layout reserves
-  // nothing (see ChapterHtmlSlimParser::addLineToPage), so shifting here would push the words
-  // out of their own line box and into the one below.
+  const LinePlacement placed = linePlacement(renderer, baseFontId, x, y, suppressRuby);
   const uint16_t rubyScale = ruby::horizontalScale(renderer, fontId);
-  const int rubyShift = (suppressRuby ? 0 : getRubyShift(ascender, rubyScale)) + sizedWordDrop(renderer, fontId);
 
   for (uint16_t i = 0; i < numWords; i++) {
     const char* word = wordText(i);
-    const uint8_t boundary = focusBoundary(i);
-    const GfxRenderer::LaidOutText laidOut = laidOutWord(i);
-    const int wordX = xposArr[i] + x;
-    // Inline font-size override: this word was MEASURED with its own font (see
-    // ParsedText::calculateWordWidths), so it must draw with the same one.
-    const uint16_t wordScale = wordFontScale(i);
+    const WordPlacement at = wordPlacement(renderer, placed, i);
+    const uint16_t wordScale = at.scale;
     const bool wordScaled = wordScale != WORD_SCALE_ONE;
-    const int32_t wordFontOverride = wordFont(i);
-    const int wordFontId = wordFontOverride != 0 ? wordFontOverride : fontId;
+    const int wordFontId = at.fontId;
     const EpdFontFamily::Style currentStyle = wordStyle(i);
-    const auto baseDir =
-        static_cast<BidiUtils::BidiBaseDir>(BidiUtils::detectParagraphLevel(word, blockStyle.isRtl ? 1 : 0));
-
-    // SUP/SUB shift the baseline passed to drawText; the glyph is also scaled 50% inside
-    // drawText, so these offsets are chosen relative to the full-size ascender:
-    //   SUP: raise by 40% of ascender — sits clearly above the cap-height
-    //   SUB: lower by 25% of ascender — descends below baseline without clashing with ascenders below
-    int wordY = y + rubyShift;
-    // drawTextScaled treats y as the top of a line box drawn ENTIRELY at `scale`, so it puts the
-    // baseline at y + ascender*scale. That holds for the dictionary popup, which scales whole
-    // paragraphs and scales their line advance to match. Here the line box is the block's own
-    // height and only this word is scaled, so that baseline is wrong in both directions: an
-    // enlarged word (a lettrine) sinks a full extra ascender and overlaps the line below, and a
-    // shrunk one (a small-caps run) floats above its neighbours. Shift back onto the line's
-    // baseline so a scaled word sits on the same one as the text around it.
-    // Rounds the way GfxRenderer's own scaleSigned does, so the shift cancels its offset exactly.
-    if (wordScaled) wordY += ascender - static_cast<int>((ascender * wordScale + 128) / WORD_SCALE_ONE);
-    // A word in another loaded size: drawText puts its baseline at its own ascender, so the same
-    // correction lands it on the line's baseline.
-    if (wordFontId != fontId) wordY += ascender - renderer.getFontAscenderSize(wordFontId);
-    if (EpdFontFamily::isSup(currentStyle)) {
-      wordY -= ascender * 2 / 5;
-    } else if (EpdFontFamily::isSub(currentStyle)) {
-      wordY += ascender / 4;
-    }
-
-    const int drawX = wordX;
-
-    if (boundary > 0) {
-      // Place the logical prefix on the right for RTL words. Each run is reordered by drawText.
-      // The bold prefix is bounded to 9 codepoints by the clamp on targetBoldChars in
-      // ParsedText::addWord; 9 UTF-8 codepoints occupy at most 9 * 4 = 36 bytes, +1 for null = 37.
-      // The split offset is computed at cache-creation time to avoid font metric lookups at render time.
-      static constexpr size_t MAX_FOCUS_PREFIX_BYTES = 9 * 4 + 1;
-      char boldBuf[40];
-      static_assert(sizeof(boldBuf) >= MAX_FOCUS_PREFIX_BYTES,
-                    "boldBuf too small for max focus prefix (9 codepoints * 4 UTF-8 bytes + null)");
-      const auto boldStyle = static_cast<EpdFontFamily::Style>(currentStyle | EpdFontFamily::BOLD);
-      const size_t boldLen =
-          std::min<size_t>({static_cast<size_t>(boundary), static_cast<size_t>(wordTextLen(i)), sizeof(boldBuf) - 1});
-      memcpy(boldBuf, word, boldLen);
-      boldBuf[boldLen] = '\0';
-      // Numeric runs keep LTR order even inside an RTL paragraph. Match layout.
-      const bool rtl = BidiUtils::startsWithRtl(word);
-      const int prefixX = drawX + (rtl ? focusSplitXArr[i] : 0);
-      const int suffixX = drawX + (rtl ? 0 : focusSplitXArr[i]);
-      renderer.drawTextScaled(wordFontId, prefixX, wordY, boldBuf, wordScale, inkBlack, boldStyle, baseDir,
-                              blockStyle.letterSpacing);
-      renderer.drawTextScaled(wordFontId, suffixX, wordY, word + boldLen, wordScale, inkBlack, currentStyle, baseDir,
-                              blockStyle.letterSpacing);
-    } else if (laidOut.display != nullptr && wordScale == WORD_SCALE_ONE) {
-      // A complex-script word draws the form layout measured, without shaping it again.
-      renderer.drawText(wordFontId, drawX, wordY, laidOut, inkBlack, currentStyle, baseDir, blockStyle.letterSpacing);
-    } else {
-      renderer.drawTextScaled(wordFontId, drawX, wordY, word, wordScale, inkBlack, currentStyle, baseDir,
-                              blockStyle.letterSpacing);
-    }
+    const int drawX = at.x;
+    const int wordY = at.top + scriptShift(currentStyle, ascender);
+    drawWord(renderer, placed, at, i, inkBlack);
 
     // Horizontal ruby text rendering
     if (blockHasRuby && !suppressRuby && i < rubyTexts.size() && !rubyTexts[i].empty() &&
@@ -519,13 +595,11 @@ void TextBlock::render(const GfxRenderer& renderer, const int baseFontId, const 
     }
 
     if (EpdFontFamily::hasTextDecoration(currentStyle)) {
+      const auto baseDir =
+          static_cast<BidiUtils::BidiBaseDir>(BidiUtils::detectParagraphLevel(word, blockStyle.isRtl ? 1 : 0));
       int lineStartX = drawX;
       int lineWidth =
           renderer.getTextWidthScaled(wordFontId, word, wordScale, currentStyle, baseDir, blockStyle.letterSpacing);
-
-      if (EpdFontFamily::isSupSub(currentStyle)) {
-        lineWidth = (lineWidth + 1) / 2;
-      }
 
       // Do not decorate the synthetic em-space used for paragraph indentation.
       if (wordTextLen(i) >= 3 && static_cast<uint8_t>(word[0]) == 0xE2 && static_cast<uint8_t>(word[1]) == 0x80 &&
@@ -534,9 +608,6 @@ void TextBlock::render(const GfxRenderer& renderer, const int baseFontId, const 
         lineStartX += renderer.getTextAdvanceX(wordFontId, "\xe2\x80\x83", currentStyle, blockStyle.letterSpacing);
         lineWidth = renderer.getTextWidthScaled(wordFontId, visibleText, wordScale, currentStyle, baseDir,
                                                 blockStyle.letterSpacing);
-        if (EpdFontFamily::isSupSub(currentStyle)) {
-          lineWidth = (lineWidth + 1) / 2;
-        }
       }
 
       // Placed from this word's own glyphs: its font or scale, and the half-size SUP/SUB glyphs,
@@ -583,7 +654,8 @@ bool TextBlock::serialize(HalFile& file) const {
   // annotations, bit 1 = per-word font ids (inline font-size).
   serialization::writePod(file, numWords);
   serialization::writePod(file, static_cast<uint8_t>((focusPresent ? FLAG_FOCUS : 0) | (fontsPresent ? FLAG_FONTS : 0) |
-                                                     (displayPresent ? FLAG_DISPLAY : 0)));
+                                                     (displayPresent ? FLAG_DISPLAY : 0) |
+                                                     (blockStyle.noGuideline ? FLAG_NO_GUIDELINE : 0)));
   serialization::writePod(file, textBytes);
   serialization::writePod(file, paragraphStartWord);
   if (displayPresent) {
@@ -630,25 +702,27 @@ bool TextBlock::serialize(HalFile& file) const {
   serialization::writePod(file, dropCap.inkTop);
   serialization::writePod(file, dropCap.scale);
   serialization::writePod(file, dropCap.style);
+  serialization::writePod(file, static_cast<uint8_t>(dropCap.opensWord));
 
   return true;
 }
 
-std::unique_ptr<TextBlock> TextBlock::deserialize(HalFile& file) {
+std::unique_ptr<TextBlock> TextBlock::deserialize(HalFile& file, bool* const lowMemory) {
   uint16_t wc;
   uint8_t flags;
   uint16_t textBytes;
   uint16_t paragraphStartWord;
   uint16_t displayBytes = 0;
-  serialization::readPod(file, wc);
-  serialization::readPod(file, flags);
-  serialization::readPod(file, textBytes);
-  serialization::readPod(file, paragraphStartWord);
-  const bool hasDisplay = (flags & FLAG_DISPLAY) != 0;
-  if (hasDisplay) {
-    serialization::readPod(file, displayBytes);
+  if (!serialization::readPods(file, wc, flags, textBytes, paragraphStartWord)) {
+    LOG_ERR("TXB", "Failed to read line header");
+    return nullptr;
   }
-  if ((flags & ~(FLAG_FOCUS | FLAG_FONTS | FLAG_DISPLAY)) != 0 || (hasDisplay && wc == 0)) {
+  const bool hasDisplay = (flags & FLAG_DISPLAY) != 0;
+  if (hasDisplay && !serialization::readPod(file, displayBytes)) {
+    LOG_ERR("TXB", "Failed to read display size");
+    return nullptr;
+  }
+  if ((flags & ~(FLAG_FOCUS | FLAG_FONTS | FLAG_DISPLAY | FLAG_NO_GUIDELINE)) != 0 || (hasDisplay && wc == 0)) {
     LOG_ERR("TXB", "Deserialization failed: bad flags 0x%02X", flags);
     return nullptr;
   }
@@ -667,6 +741,7 @@ std::unique_ptr<TextBlock> TextBlock::deserialize(HalFile& file) {
   std::unique_ptr<TextBlock> block(new (std::nothrow) TextBlock());
   if (!block) {
     LOG_ERR("TXB", "OOM: TextBlock");
+    if (lowMemory) *lowMemory = true;
     return nullptr;
   }
   block->numWords = wc;
@@ -676,12 +751,21 @@ std::unique_ptr<TextBlock> TextBlock::deserialize(HalFile& file) {
   block->focusPresent = (flags & FLAG_FOCUS) != 0;
   block->fontsPresent = (flags & FLAG_FONTS) != 0;
   block->displayPresent = hasDisplay;
+  block->blockStyle.noGuideline = (flags & FLAG_NO_GUIDELINE) != 0;
 
   if (wc > 0) {
     const size_t size = arenaSize(wc, block->focusPresent, block->fontsPresent, textBytes, hasDisplay, displayBytes);
     block->arena = makeUniqueNoThrow<uint8_t[]>(size);
     if (!block->arena) {
+      // A size past the end of the file is a damaged record, whatever the heap holds.
+      const int remaining = file.available();
+      if (remaining >= 0 && size > static_cast<size_t>(remaining)) {
+        LOG_ERR("TXB", "Deserialization failed: arena of %u bytes past the end of the file",
+                static_cast<uint32_t>(size));
+        return nullptr;
+      }
       LOG_ERR("TXB", "OOM: arena %u bytes", static_cast<uint32_t>(size));
+      if (lowMemory) *lowMemory = size <= MAX_PAGE_READ_ALLOC;
       return nullptr;
     }
     if (file.read(block->arena.get(), size) != size) {
@@ -733,13 +817,17 @@ std::unique_ptr<TextBlock> TextBlock::deserialize(HalFile& file) {
   // other reader is guarded by `i < rubyTexts.size()`, so allocate lazily and only once a
   // non-empty annotation actually shows up.
   //
-  // `scratch` is reused across words: readString() resizes it to the incoming length and
+  // `scratch` is reused across words: readPageString() resizes it to the incoming length and
   // overwrites every byte, so a moved-from value carries nothing into the next iteration.
   std::string scratch;
   for (uint16_t i = 0; i < wc; i++) {
-    serialization::readString(file, scratch);
+    if (!readPageString(file, scratch, lowMemory)) {
+      LOG_ERR("TXB", "Failed to read furigana of word %u", i);
+      return nullptr;
+    }
     if (scratch.empty()) continue;
     if (block->rubyTexts.empty()) {
+      if (!pageReadFits(wc * sizeof(std::string), lowMemory)) return nullptr;
       block->rubyTexts.resize(wc);
     }
     block->rubyTexts[i] = std::move(scratch);
@@ -747,39 +835,29 @@ std::unique_ptr<TextBlock> TextBlock::deserialize(HalFile& file) {
 
   // Style (alignment + margins/padding/indent)
   BlockStyle& blockStyle = block->blockStyle;
-  serialization::readPod(file, blockStyle.alignment);
-  serialization::readPod(file, blockStyle.textAlignDefined);
-  serialization::readPod(file, blockStyle.marginTop);
-  serialization::readPod(file, blockStyle.marginBottom);
-  serialization::readPod(file, blockStyle.marginLeft);
-  serialization::readPod(file, blockStyle.marginRight);
-  serialization::readPod(file, blockStyle.paddingTop);
-  serialization::readPod(file, blockStyle.paddingBottom);
-  serialization::readPod(file, blockStyle.paddingLeft);
-  serialization::readPod(file, blockStyle.paddingRight);
-  serialization::readPod(file, blockStyle.textIndent);
-  serialization::readPod(file, blockStyle.textIndentDefined);
-  serialization::readPod(file, blockStyle.isRtl);
-  serialization::readPod(file, blockStyle.directionDefined);
-  serialization::readPod(file, blockStyle.fontId);
-  serialization::readPod(file, blockStyle.letterSpacing);
-  serialization::readPod(file, blockStyle.inkMode);
-  serialization::readPod(file, blockStyle.inkModeDefined);
+  DropCap& dropCap = block->dropCap;
+  uint8_t dropCapOpensWord = 0;
+  if (!serialization::readPods(file, blockStyle.alignment, blockStyle.textAlignDefined, blockStyle.marginTop,
+                               blockStyle.marginBottom, blockStyle.marginLeft, blockStyle.marginRight,
+                               blockStyle.paddingTop, blockStyle.paddingBottom, blockStyle.paddingLeft,
+                               blockStyle.paddingRight, blockStyle.textIndent, blockStyle.textIndentDefined,
+                               blockStyle.isRtl, blockStyle.directionDefined, blockStyle.fontId,
+                               blockStyle.letterSpacing, blockStyle.inkMode, blockStyle.inkModeDefined) ||
+      !serialization::readPods(file, dropCap.cp, dropCap.prefixCp, dropCap.inkLeft, dropCap.inkTop, dropCap.scale,
+                               dropCap.style, dropCapOpensWord)) {
+    LOG_ERR("TXB", "Failed to read line style");
+    return nullptr;
+  }
   // A corrupt byte must not commit the line to white-on-nothing: only the exact Inverted value
   // survives, anything else falls back to the always-legible Normal.
   if (blockStyle.inkMode != CssInkMode::Inverted) blockStyle.inkMode = CssInkMode::Normal;
 
-  serialization::readPod(file, block->dropCap.cp);
-  serialization::readPod(file, block->dropCap.prefixCp);
-  serialization::readPod(file, block->dropCap.inkLeft);
-  serialization::readPod(file, block->dropCap.inkTop);
-  serialization::readPod(file, block->dropCap.scale);
-  serialization::readPod(file, block->dropCap.style);
-  block->dropCap.style &= DROP_CAP_STYLE_MASK;
-  // Bound what a corrupt record can ask the glyph scaler for: an absurd scale would blow up
-  // the block-replication loop (and paint over the page) rather than fail. The cap matches the
+  dropCap.style &= DROP_CAP_STYLE_MASK;
+  dropCap.opensWord = dropCapOpensWord != 0;
+  // Bound what a corrupt record can ask the glyph scaler for: an absurd scale would
+  // paint over the page. The cap matches the
   // ceiling ParsedText applies when it chooses the scale.
-  if (block->dropCap.scale > MAX_DROP_CAP_SCALE) block->dropCap = DropCap{};
+  if (dropCap.scale > MAX_DROP_CAP_SCALE) dropCap = DropCap{};
 
   return block;
 }

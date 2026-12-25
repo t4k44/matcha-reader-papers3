@@ -70,6 +70,9 @@ class Epub {
   bool openProtection();
   void discoverCssFilesFromZip(ZipFile* sharedZip = nullptr);
   void parseCssFiles() const;
+  // Builds book.bin (spine, table of contents, sizes) and, unless skipLoadingCss, the CSS cache, then loads it.
+  bool buildCache(bool skipLoadingCss, BmpConvertCancelFn shouldCancel, void* cancelCtx);
+  void releaseIndexingLists();
 
  public:
   // Cache folder for the book at `filepath`, keyed by the size and date of the file at
@@ -122,8 +125,6 @@ class Epub {
   // shouldCancel is polled during cover extraction and decode; on cancel partial files are
   // removed and the call returns false, so a long thumbnail generation can give way to input.
   bool generateThumbBmp(int height, BmpConvertCancelFn shouldCancel = nullptr, void* cancelCtx = nullptr) const;
-  // Locate the cover without building spine, TOC, or reading caches.
-  bool generateThumbBmpFromSource(int height);
   uint8_t* readItemContentsToBytes(const std::string& itemHref, size_t* size = nullptr,
                                    bool trailingNullByte = false) const;
   bool readItemContentsToStream(const std::string& itemHref, Print& out, size_t chunkSize, bool allowEarlyStop = false,
@@ -143,6 +144,8 @@ class Epub {
   int getTocItemsCount() const;
   int getTocIndexForSpineIndex(int spineIndex) const;
   size_t getCumulativeSpineItemSize(int spineIndex) const;
+  // Bytes of one spine file.
+  size_t getSpineItemSize(int spineIndex) const;
   // First spine index whose cumulative size reaches `bytes`, or -1 past the end.
   int getSpineIndexForSize(size_t bytes) const;
   int getSpineIndexForTextReference() const;
@@ -152,7 +155,9 @@ class Epub {
   CssParser* getCssParser() const { return cssParser.get(); }
   // The stylesheets the chapter at chapterHref links, read from its HTML already extracted to
   // htmlPath, as a filter for the CSS cache loads (see CssParser::StylesheetFilter).
-  CssParser::StylesheetFilter stylesheetFilterFor(const std::string& htmlPath, const std::string& chapterHref) const;
+  // nullopt when a file could not be read.
+  std::optional<CssParser::StylesheetFilter> stylesheetFilterFor(const std::string& htmlPath,
+                                                                 const std::string& chapterHref) const;
   // Whether the parsed-CSS cache exists (always true for TXT/MD, which have none to build);
   // load() rebuilds it when missing.
   bool hasCssCache() const;

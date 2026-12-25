@@ -2,6 +2,8 @@
 
 #include <Arduino.h>
 #include <BmpToBmpConverter.h>
+#include <CoverBmpFile.h>
+#include <DirListing.h>
 #include <FsHelpers.h>
 #include <HalStorage.h>
 #include <Logging.h>
@@ -115,6 +117,8 @@ std::string MangaBook::findCoverImage(const std::string& folderPath, BmpConvertC
       if (firstAnyImage.empty() || imgFn < firstAnyImage) firstAnyImage = imgName;
     }
   }
+  // A listing cut short (low heap) may have missed the first page: no cover now, so no wrong thumb is made.
+  if (dir && listingCutShort(dir)) return "";
   if (dir) dir.close();
   const std::string& chosen = !firstPageImage.empty() ? firstPageImage : firstAnyImage;
   if (!chosen.empty()) return folderPath + "/" + chosen;
@@ -143,10 +147,8 @@ std::string MangaBook::getThumbBmpPath(int height) const {
 bool MangaBook::generateThumbBmp(int height, BmpConvertCancelFn shouldCancel, void* cancelCtx) const {
   if (height <= 0) return false;
   const std::string thumbPath = getThumbBmpPath(height);
-  // hasContent(), not exists(): the destination is opened for writing before the page image is
-  // converted, so a failed or cancelled run leaves a 0-byte file that exists() would report as
-  // a finished thumbnail forever (see Epub::generateThumbBmp).
-  if (FsHelpers::hasContent("MNG", thumbPath)) return true;
+  // hasCompleteBmp(), not exists(): a reset or power loss during the conversion leaves a cut file.
+  if (FsHelpers::hasCompleteBmp("MNG", thumbPath)) return true;
 
   const std::string cover = findCoverImage(folderPath, shouldCancel, cancelCtx);
   if (cover.empty()) return false;
@@ -158,8 +160,9 @@ bool MangaBook::generateThumbBmp(int height, BmpConvertCancelFn shouldCancel, vo
   Storage.mkdir(getCachePath().c_str());
   HalFile src;
   if (!Storage.openFileForRead("MNG", cover, src)) return false;
-  HalFile out;
-  if (!Storage.openFileForWrite("MNG", thumbPath, out)) return false;
+  CoverBmpFile thumb;
+  if (!thumb.open("MNG", thumbPath)) return false;
+  HalFile& out = thumb.stream();
   // Cover the 2:3 cover box and let the converter trim the overflow -- same box as Epub's, so a
   // manga thumb draws through the same fast packed path instead of a crop at draw time.
   const int targetWidth = (height * 2) / 3;
@@ -173,14 +176,8 @@ bool MangaBook::generateThumbBmp(int height, BmpConvertCancelFn shouldCancel, vo
     // cell instead makes a dithered cover come out near-black -- see BmpToBmpConverter.
     ok = BmpToBmpConverter::bmpFileTo1BitBmpStreamWithSize(src, out, targetWidth, height, shouldCancel, cancelCtx);
   }
-  // Explicit close() before Storage.remove() on the same path (required despite
-  // DESTRUCTOR_CLOSES_FILE); a partial thumb must not survive to masquerade as a cached one.
-  src.close();
-  out.close();
-  if (!ok) {
-    Storage.remove(thumbPath.c_str());
-    LOG_ERR("MNG", "Thumb generation failed for %s (h=%d)", cover.c_str(), height);
-  }
+  ok = thumb.finish(ok);
+  if (!ok) LOG_ERR("MNG", "Thumb generation failed for %s (h=%d)", cover.c_str(), height);
   return ok;
 }
 
@@ -332,6 +329,12 @@ bool MangaBook::scanImages() {
       }
     }
     file.close();
+  }
+  if (listingCutShort(dir)) {
+    // Pages after a gap would pair with the wrong image: none rather than wrong ones.
+    LOG_ERR("MNG", "Listing of %s cut short", dirPath.c_str());
+    imageFiles = {};
+    return false;
   }
   dir.close();
   const unsigned long scanMs = millis() - scanStart;

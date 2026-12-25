@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 
+class HalFile;
+
 // Same shape as DailyReading: both feed the same calendar widget.
 struct BookDay {
   uint16_t year;
@@ -39,21 +41,23 @@ class BookStats {
   // of reading one book every day, for 12KB; a longer file keeps its most recent 2000.
   static constexpr size_t MAX_DAYS = 2000;
 
-  // Loads this book's history. Returns false only on a read error; a book with no history yet
-  // loads clean and empty, which is the normal first-open case. withServerCopy also takes in what the
-  // last Refresh Stats downloaded for it (bookdownload): for screens that show it and the first open,
-  // not for every save, which would scan that file each time.
+  // Loads this book's history. Returns false only on a read error; a book with no history yet, or with
+  // a damaged file, loads clean and empty. withServerCopy also takes in what the last Refresh Stats
+  // downloaded for it (bookdownload): for screens that show it and the first open, not for every save,
+  // which would scan that file each time.
   bool load(const char* bookPath, bool withServerCopy = false);
   bool save() const;
 
-  // One session = one opening. Called from each reader's onEnter, which runs once per open:
-  // readers survive their own menus (startActivityForResult), so those do not re-count.
-  //
-  // Accepted inaccuracy: a sleep-wake re-enters the reader (main.cpp, lastSleepFromReader) and
-  // counts again, so a read broken by sleep reads as several sessions.
+  // Called from each reader's onEnter: brings a moved book's history along and takes in a finished
+  // state the server knows. It does not count a session; recordSession() does.
   static bool recordOpen(const char* bookPath);
 
-  // Sessions are counted by recordOpen, not here: an opening counts even if it banks no minute.
+  // One session = one opening in which a page was turned or a minute passed. Called at most once per
+  // open: readers survive their own menus (startActivityForResult), so those do not re-count, and a
+  // sleep-wake that leaves without reading counts nothing.
+  static bool recordSession(const char* bookPath);
+
+  // Sessions are counted by recordSession, not here: a page turn earns one even with no minute banked.
   void recordMinutes(uint16_t year, uint8_t month, uint8_t day, uint16_t minutes);
 
   // Adds to the dictionary counters and saves: words whose definition was shown, and sentences
@@ -115,13 +119,20 @@ class BookStats {
   // Takes in what the sync server has for this book (bookdownload): the larger value per day and the
   // larger session count. True when that changed anything.
   bool mergeDownloaded(bool& finishedOnServer);
+  // load() for a caller that holds the file mutex already.
+  bool loadLocked(const char* bookPath, bool withServerCopy = false);
   bool loadLocal(const char* bookPath);
+  void clear();
+  // Takes in what the open history file holds, up to where it ends or stops making sense. cardError: a read
+  // failed that the file has the bytes for.
+  void parse(HalFile& f, const std::string& file, bool& cardError);
   // movePath() for a caller that holds the file mutex already (recordOpen()).
   static bool movePathLocked(const char* fromPath, const char* toPath);
   // A book moved outside the reader (over USB, on a computer) arrives with no history under its new
   // path; returns the old path of its history: the only one whose book has the same name and is gone.
   static std::string findMovedHistory(const char* bookPath);
-  // Set by load(): the server's copy changed this book and calls it finished.
+  // Set by load(withServerCopy): the server's copy changed this book; restoredFinished: and calls it finished.
+  bool serverMerged = false;
   bool restoredFinished = false;
   bool everyDevice = false;  // showEveryDevice() ran: not this card's history any more
 

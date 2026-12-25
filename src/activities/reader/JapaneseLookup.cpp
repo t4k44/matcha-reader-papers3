@@ -1,6 +1,7 @@
 #include "JapaneseLookup.h"
 
 #include <Arduino.h>
+#include <DefinitionParts.h>
 #include <DictIndex.h>
 #include <FontCacheManager.h>
 #include <FontDecompressor.h>
@@ -12,8 +13,8 @@
 
 #include <algorithm>
 
+#include "RenderLock.h"
 #include "WordSelectionScan.h"
-#include "activities/RenderLock.h"
 
 namespace japanese_lookup {
 
@@ -41,7 +42,7 @@ bool HeapCare::reclaim(GfxRenderer& renderer, const char* tag, const char* when)
 
 // Runs before the scan builds its glyph vectors, which cannot grow on a fragmented heap. Font
 // buffers regrown while drawing definitions outlive the panel and split the block the dictionary
-// caches need. 40K matches EpubReaderActivity's RESUME_HEAP_FLOOR.
+// caches need. 40K matches RESUME_HEAP_FLOOR in ReaderGlyphWarm.cpp.
 void HeapCare::reclaimAtOpen(GfxRenderer& renderer, const char* tag) {
   if (reclaimIsFutile || ESP.getMaxAllocHeap() >= 40 * 1024) return;
   reclaim(renderer, tag, "at open");
@@ -78,8 +79,8 @@ void HeapCare::releaseBeforeRead(GfxRenderer& renderer) {
   }
 }
 
-bool HeapCare::entryDropped(const bool hasResult, const std::string& definition) {
-  return DictIndex::consumeHeapLimited() && (!hasResult || definition.empty());
+bool HeapCare::entryDropped(const bool hasResult, const bool hasText) {
+  return DictIndex::consumeHeapLimited() && (!hasResult || !hasText);
 }
 
 void HeapCare::releaseAfterDrop(GfxRenderer& renderer, const char* tag) {
@@ -184,7 +185,7 @@ void appendGrammar(std::string& definition, const std::string& grammarHeadword, 
     return;
   }
   definition.reserve(mergedLen);
-  definition += "\n\n— Grammar: ";
+  definition += "\n\n" DEFINITION_GRAMMAR_HEADING;
   definition += grammarHeadword;
   definition += " —\n";
   definition += grammarDefinition;

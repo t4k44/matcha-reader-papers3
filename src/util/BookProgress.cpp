@@ -13,8 +13,8 @@
 
 #include "RemoteProgress.h"
 #include "SyncedPosition.h"
-#include "activities/home/EpubProgressUtil.h"
-#include "activities/reader/ProgressFile.h"
+#include "util/EpubProgressUtil.h"
+#include "util/ProgressFile.h"
 
 namespace {
 uint32_t readLe32(const uint8_t* p) {
@@ -28,8 +28,8 @@ void writeLe32(uint8_t* p, const uint32_t value) {
   p[3] = (value >> 24) & 0xFF;
 }
 
-// The reader's saved link back-stack (EpubReaderActivity::saveLinkStack()). After a reset, Back
-// must not return to a page from before it.
+// The reader's saved link back-stack (ReaderPlaces). After a reset, Back must not return
+// to a page from before it.
 void removeLinkStack(const std::string& cachePath) {
   const std::string linksPath = cachePath + "/links.bin";
   if (Storage.exists(linksPath.c_str())) Storage.remove(linksPath.c_str());
@@ -81,7 +81,7 @@ std::string bookCachePath(const std::string& path, const std::string& identityPa
   if (FsHelpers::hasReflowableBookExtension(path)) return Epub::makeCachePath(path, "/.crosspoint", identityPath);
   const std::string hash = std::to_string(std::hash<std::string>{}(path));
   if (FsHelpers::hasXtcExtension(path)) return "/.crosspoint/xtc_" + hash;
-  if (manga::MangaBook::isMangaFolder(path)) return manga::MangaBook::cachePathFor(path);
+  if (manga::MangaBook::isMangaFolder(identityPath)) return manga::MangaBook::cachePathFor(path);
   return {};
 }
 

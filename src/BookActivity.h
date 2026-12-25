@@ -1,6 +1,7 @@
 #pragma once
 
 #include <HalStorage.h>
+#include <StagedFile.h>
 
 #include <string>
 #include <vector>
@@ -33,8 +34,7 @@ class Writer {
   void abort();
 
  private:
-  HalFile file;
-  bool ok = false;
+  StagedFile file;
 };
 
 // The saved history of the book at `bookPath`; false when there is none.

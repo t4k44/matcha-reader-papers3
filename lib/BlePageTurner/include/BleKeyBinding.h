@@ -11,7 +11,7 @@
 // RAW HID frame (report id, byte index, value; see freeink::RawButtonEvent). The
 // decoded usage is too lossy for that: the decoder drops the second byte of the
 // three-button remote and cuts 16-bit usages to 8 bits. Each remote (by BLE address) has one table of at
-// most 8 slots, saved in settings.json and applied again on reconnect.
+// most 12 slots, saved in settings.json and applied again on reconnect.
 //
 // Binding policy is shared by the runtime, settings screen and tests. Device-specific
 // report profiles come from the SDK; reader actions and saved overrides stay here.
@@ -22,10 +22,12 @@ inline constexpr uint32_t kWaitMs = 15000;
 // Held this long or more is a "hold". A host whose own buttons skip chapters on a
 // hold should use the same number and pin it with a static_assert.
 inline constexpr uint32_t kHoldMs = 700;
+// A second press within this time after the first release is a double press.
+inline constexpr uint32_t kDoubleMs = 300;
 
-// Stored by value in settings.json (bits 28-31 of a slot): new actions go last, and the
+// Stored by value in settings.json (bits 26-31 of a slot): new actions go last, and the
 // numbers never change (a test pins them). The four moves are the remote's own;
-// ReaderMenu and SaveQuote are handed to the host, which runs its own action of that name.
+// the others are handed to the host, which runs its own action of that name.
 enum class Action : uint8_t {
   None,
   NextPage,
@@ -35,20 +37,45 @@ enum class Action : uint8_t {
   ReaderMenu,
   SaveQuote,
   Confirm,
-  Back
+  Back,
+  Sleep,
+  Refresh,
+  ToggleLight,
+  NightMode,
+  Bookmark,
+  Footnotes,
+  Dictionary,
+  Sync
 };
+inline constexpr Action kLastAction = Action::Sync;
+static_assert(static_cast<uint8_t>(kLastAction) <= 63, "an action has six bits in a slot");
+
+// Actions that open or mark something on the page: they count as activity whatever the book says.
+constexpr bool isPageShortcut(const Action a) {
+  return a == Action::ReaderMenu || a == Action::SaveQuote || a == Action::Bookmark || a == Action::Footnotes ||
+         a == Action::Dictionary;
+}
 
 // One slot: bits 0-23 the button code (value | byte index << 8 | report id << 16),
 // bit 24 "hold", bit 25 "any report id" (built-in defaults only, since that remote's
-// report id has not been measured), bits 28-31 the action.
+// report id has not been measured), bits 28-31 the action's low four bits, bits 26-27 its high
+// two. Firmware that knows only the low four drops a slot with a high bit set.
 using Binding = uint32_t;
 inline constexpr uint32_t kCodeMask = 0x00FFFFFFu;
 inline constexpr uint32_t kHoldBit = 1u << 24;
 inline constexpr uint32_t kAnyReportBit = 1u << 25;
 inline constexpr uint8_t kActionShift = 28;
+inline constexpr uint8_t kActionHighShift = 26;
 
-inline constexpr uint8_t kMaxBindings = 8;  // 4 buttons x tap/hold
-inline constexpr uint8_t kMaxRemotes = 4;   // = BleKeyboardHost::kMaxBonds
+inline constexpr uint8_t kMaxBindings = 12;  // 4 buttons x tap/hold/double
+inline constexpr uint8_t kMaxRemotes = 4;    // = BleKeyboardHost::kMaxBonds
+
+// A double press is stored, learned and looked up as a tap of this code. The byte index of a real
+// button is 0-7 or 0xFF, so flipping bit 6 of it gives an index no button has: firmware that does
+// not know double presses keeps the slot and never matches it.
+inline constexpr uint32_t kDoubleFlip = 0x4000u;
+constexpr uint32_t doubleCode(const uint32_t code) { return code ^ kDoubleFlip; }
+constexpr bool isDouble(const uint32_t code) { return ((code >> 14 ^ code >> 15) & 1u) != 0; }
 
 struct RemoteTable {
   char addr[18];
@@ -57,16 +84,18 @@ struct RemoteTable {
 };
 
 constexpr Binding makeBinding(const uint32_t code, const bool hold, const Action action) {
-  return (code & kCodeMask) | (hold ? kHoldBit : 0u) | static_cast<uint32_t>(action) << kActionShift;
+  const auto a = static_cast<uint32_t>(action);
+  return (code & kCodeMask) | (hold ? kHoldBit : 0u) | (a & 0xFu) << kActionShift | (a >> 4 & 0x3u) << kActionHighShift;
 }
-constexpr Action actionOf(const Binding b) { return static_cast<Action>(b >> kActionShift); }
+constexpr Action actionOf(const Binding b) {
+  return static_cast<Action>(b >> kActionShift | (b >> kActionHighShift & 0x3u) << 4);
+}
 
-// A slot read from the card is kept only when every bit means something: an action
-// in range, a non-zero value, no unknown bit. Garbage is dropped rather than turned
+// A slot read from the card is kept only when it means something: an action in range
+// and a non-zero value. Garbage is dropped rather than turned
 // into a button that does something odd.
 constexpr bool valid(const Binding b) {
-  return (b & ~(kCodeMask | kHoldBit | kAnyReportBit | 0xF0000000u)) == 0 && (b & 0xFFu) != 0 &&
-         actionOf(b) != Action::None && static_cast<uint8_t>(actionOf(b)) <= static_cast<uint8_t>(Action::Back);
+  return (b & 0xFFu) != 0 && actionOf(b) != Action::None && actionOf(b) <= kLastAction;
 }
 
 constexpr bool matches(const Binding b, const uint32_t code, const bool hold) {
@@ -74,7 +103,7 @@ constexpr bool matches(const Binding b, const uint32_t code, const bool hold) {
   return ((b ^ (code | (hold ? kHoldBit : 0u))) & mask) == 0;
 }
 
-// Lookup: at most 8 compares over 32 contiguous bytes, no allocation.
+// Lookup: at most 12 compares over 48 contiguous bytes, no allocation.
 inline Action lookup(const RemoteTable& t, const uint32_t code, const bool hold) {
   for (uint8_t i = 0; i < t.count; ++i) {
     if (matches(t.bindings[i], code, hold)) return actionOf(t.bindings[i]);
@@ -93,14 +122,19 @@ inline bool find(const RemoteTable& t, const Action action, Binding& out) {
 }
 
 inline const char* actionName(const Action action) {
-  static const char* const kNames[] = {"none",        "next",       "prev",    "next_chapter", "prev_chapter",
-                                       "reader_menu", "save_quote", "confirm", "back"};
-  return kNames[static_cast<uint8_t>(action) <= static_cast<uint8_t>(Action::Back) ? static_cast<uint8_t>(action) : 0];
+  static const char* const kNames[] = {"none",        "next",         "prev",       "next_chapter", "prev_chapter",
+                                       "reader_menu", "save_quote",   "confirm",    "back",         "sleep",
+                                       "refresh",     "toggle_light", "night_mode", "bookmark",     "footnotes",
+                                       "dictionary",  "sync"};
+  static_assert(std::size(kNames) == static_cast<size_t>(kLastAction) + 1);
+  return kNames[action <= kLastAction ? static_cast<uint8_t>(action) : 0];
 }
 
 // "3:1=02" (report id 3, byte 1, value 0x02); "1=02" for an any-report default slot;
 // "0x43" for a button known only by the key the decoder read (byte index 0xFF).
-inline void formatCode(char* out, const size_t n, const Binding b) {
+// A double press shows the code of its button.
+inline void formatCode(char* out, const size_t n, const Binding slot) {
+  const Binding b = isDouble(slot) ? doubleCode(slot) : slot;
   if (((b >> 8) & 0xFF) == 0xFF) {
     snprintf(out, n, "0x%02X", static_cast<unsigned>(b & 0xFF));
   } else if (b & kAnyReportBit) {
@@ -184,8 +218,8 @@ inline bool clearAction(RemoteTable& t, const Action action) {
   return changed;
 }
 
-// Store a learned button. An action has one button and a gesture (button + tap or
-// hold) does one thing: the old slots of both go. false when the table is full,
+// Store a learned button. An action has one button and a gesture (button + tap, hold
+// or double press) does one thing: the old slots of both go. false when the table is full,
 // never a silent overwrite.
 inline bool learn(RemoteTable& t, const Action action, const uint32_t code, const bool hold) {
   clearAction(t, action);
@@ -201,43 +235,74 @@ inline bool learn(RemoteTable& t, const Action action, const uint32_t code, cons
 
 // --- Decision for each raw edge ------------------------------------------------
 
-// A press still waiting to become a tap or a hold. Only for a button WITH a hold slot.
-struct HoldWait {
+// A press still waiting to become a tap, a hold or a double press. Only for a button WITH a
+// hold or a double slot.
+struct PressWait {
   uint32_t code = 0;
-  uint32_t atMs = 0;
+  uint32_t atMs = 0;  // when it went down; after the release, when it came up
   Action tap = Action::None;
   Action hold = Action::None;
+  Action twice = Action::None;
   bool active = false;
+  bool released = false;  // a short press is over, a second one may follow
 };
+
+// Call before onRawEdge() for the same edge: the tap still waiting for a second press, when this
+// press is another button or came too late.
+inline Action settleTap(PressWait& w, const uint32_t code, const bool pressed, const uint32_t atMs) {
+  if (!pressed || !w.active || !w.released) return Action::None;
+  if (w.code == code && atMs - w.atMs <= kDoubleMs) return Action::None;
+  w.active = false;
+  return w.tap;
+}
 
 // The ONE decision for a raw edge of a remote with a table. `legacy` is what the old
 // usage mapping gives the key read from the same frame: a button the table does not
 // name keeps turning pages the way it always did.
-//   - Press, no hold slot for the button: act now (page turns stay at 1-2 ms).
-//   - Press, the button has a hold slot: wait; a release before kHoldMs is a tap,
-//     later is a hold.
+//   - Press, no hold or double slot for the button: act now (page turns stay at 1-2 ms).
+//   - Press, the button has one: wait. A release after kHoldMs is a hold. A release before it is
+//     a tap, at once without a double slot, else once kDoubleMs passed with no second press.
+//   - Second press in time: the double press, at once.
 //   - Release: only ends a wait.
 inline Action onRawEdge(const RemoteTable& t, const uint32_t code, const bool pressed, const uint32_t atMs,
-                        const Action legacy, HoldWait& w) {
+                        const Action legacy, PressWait& w) {
   if (pressed) {
+    if (w.active && w.released && w.code == code) {
+      w.active = false;
+      return w.twice;
+    }
     const Action tap = lookup(t, code, false);
     const Action now = tap != Action::None ? tap : legacy;
     const Action hold = lookup(t, code, true);
-    if (hold == Action::None) return now;
-    w = HoldWait{code, atMs, now, hold, true};
+    const Action twice = lookup(t, doubleCode(code), false);
+    if (hold == Action::None && twice == Action::None) return now;
+    w = PressWait{code, atMs, now, hold, twice, true, false};
     return Action::None;
   }
-  if (!w.active || w.code != code) return Action::None;
+  if (!w.active || w.released || w.code != code) return Action::None;
+  const bool held = atMs - w.atMs >= kHoldMs;
+  if (!held && w.twice != Action::None) {
+    w.released = true;
+    w.atMs = atMs;
+    return Action::None;
+  }
   w.active = false;
-  return atMs - w.atMs < kHoldMs ? w.tap : w.hold;
+  return held && w.hold != Action::None ? w.hold : w.tap;
 }
 
-// Called every pass: a waiting button still down after kHoldMs is a hold, acted on
-// now without waiting for the release.
-inline Action pollHold(HoldWait& w, const uint32_t nowMs) {
-  if (!w.active || nowMs - w.atMs < kHoldMs) return Action::None;
+// Called every pass: a button still down after kHoldMs is a hold (a tap without a hold slot), acted
+// on now without waiting for the release. A released one with no second press is a tap.
+inline Action pollPress(PressWait& w, const uint32_t nowMs) {
+  if (!w.active) return Action::None;
+  const uint32_t waited = nowMs - w.atMs;
+  if (w.released) {
+    if (waited <= kDoubleMs) return Action::None;
+    w.active = false;
+    return w.tap;
+  }
+  if (waited < kHoldMs) return Action::None;
   w.active = false;
-  return w.hold;
+  return w.hold != Action::None ? w.hold : w.tap;
 }
 
 // Tick state: the table is picked ONCE per link (off the hot path) and forgotten
@@ -246,7 +311,7 @@ struct Router {
   const RemoteTable* table = nullptr;
   bool chosen = false;
   bool linked = false;
-  HoldWait wait;
+  PressWait wait;
 
   void follow(const bool isLinked) {
     if (isLinked == linked) return;

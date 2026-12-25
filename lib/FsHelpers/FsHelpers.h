@@ -21,9 +21,8 @@ inline bool hasContent(const char* moduleName, const char* path) {
 inline bool hasContent(const char* moduleName, const std::string& path) { return hasContent(moduleName, path.c_str()); }
 
 // A generated cover/thumbnail counts as usable only if its BMP is whole and in a format the
-// renderer actually supports. Every converter opens its destination before it knows the decode
-// will succeed, so an interrupted run leaves a non-empty but truncated file -- which hasContent()
-// alone would trust forever, making one bad moment permanent and silent.
+// renderer actually supports. A power cut during the conversion leaves a cut file, which hasContent()
+// would accept.
 // reserved1, when given, receives the header's bfReserved1.
 bool hasCompleteBmp(const char* moduleName, const char* path, uint16_t* reserved1 = nullptr);
 
@@ -40,6 +39,9 @@ inline bool hasCurrentThumbBmp(const char* moduleName, const std::string& path, 
 std::string decodeUriEscapes(const std::string& path);
 
 std::string normalisePath(const std::string& path);
+
+// Locale-independent equality: folds ASCII A-Z only; other bytes compare exactly.
+bool equalsIgnoreAsciiCase(std::string_view lhs, std::string_view rhs);
 
 // Numeric-aware, case-insensitive comparison ("2" < "10"). Returns true when str1 orders
 // before str2. Same ordering sortFileList applies within the file/directory groups.

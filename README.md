@@ -135,7 +135,7 @@ A cover grid of every book on the card and a tab bar for Home, Library, File Tra
 
 ### Reading insights
 
-Streak, minutes today and this week, your best day, books finished and a calendar, split by language: tap the title (**Insights ▾**) to pick one. Each book has its own insights, and finishing one shows a summary. The **Insights** sleep screen shows them on a split-flap board. With the CrossPoint sync server they sync across devices and come back to a reset device. **Refresh Insights** also uploads the reading position of every book you opened on the device. A reading day can start at a time you choose instead of midnight. See [Guide §7](USER_GUIDE.md#7-reading-insights) and [§3.7](USER_GUIDE.md#37-sleep-screen).
+Streak, minutes today and this week, your best day, books finished and a calendar, split by language: tap the title (**Insights ▾**) to pick one. Each book has its own insights, and finishing one shows a summary. On a touch screen, tap a day on either calendar to see that day's reading time. The **Insights** sleep screen shows them on a split-flap board. With the CrossPoint sync server they sync across devices and come back to a reset device. **Refresh Insights** also uploads the reading position of every book you opened on the device. A reading day can start at a time you choose instead of midnight. See [Guide §7](USER_GUIDE.md#7-reading-insights) and [§3.7](USER_GUIDE.md#37-sleep-screen).
 
 <p align="center">
   <img src="docs/images/screenshots/insights.png" width="240" alt="Insights with streak, insight cards and calendar">
@@ -154,13 +154,22 @@ A wallpaper over the page you were reading. The book shows through. See [Guide �
 
 - Jump Back and Recent Pages: after a jump (to a chapter, a percentage, a bookmark or a clipping, or with Chapter Skip), the reader menu shows **Jump Back** under Select Chapter, with the percentage it leads to; choose it again to undo. **Recent Pages** lists the last places you read, as "Chapter · Page 3 · 21:14" (the page within the chapter). In the full-screen menu and the toolbar's More panel; kept through sleep. Books, not manga or XTC
 - Clippings and highlights work in vertical text too
+- Vertical text follows the book's CSS rules for elements inside other elements, such as a paragraph inside a note. **Embedded Style** (on by default) turns the book's CSS on and off
+- Lists in vertical text show their numbers and bullets above the text of each item, and the item's columns start lower than the text around the list. Kanji and kana numbers (一, 十, 壱拾, い, イ), letters, roman numerals and Greek letters (a, B, IV, β; Greek only with a reader font that has it) are shown where the book asks for them, also in horizontal text. See [Guide §6.3](USER_GUIDE.md#63-japanese-books)
+- Bold kanji and kana from a font with no bold style (the built-in Japanese characters, a `.cpfont` with one style) are drawn thicker instead of regular. See [Guide §6.3](USER_GUIDE.md#63-japanese-books)
+- Tables in vertical text: each row is a column, with a gap between its cells and header cells in bold. See [Guide §6.3](USER_GUIDE.md#63-japanese-books)
+- Links and footnotes work in vertical text too: a line down the left side marks a link, and on a touch device you tap it to follow it. See [Guide: Links and footnotes](USER_GUIDE.md#links-and-footnotes)
 - Translate the selected text from the touch selection bar
 - Optimize EPUB on upload: splits single-file novels into chapters and fits images to the screen
 - Updating an EPUB, TXT or Markdown book keeps your place: upload or copy a new version under the same file name
-- Publisher fonts on boards with PSRAM (X4 Pro and others): a book can be drawn in the fonts it ships (TrueType and OpenType, CFF included) at the book's sizes, horizontal and vertical
+- Publisher fonts on boards with PSRAM (X4 Pro and others): **Book Font**, the default in the font list, draws a book in the fonts it ships (TrueType and OpenType, CFF included) at the book's sizes, horizontal and vertical
+- TrueType fonts from Google Fonts on boards with PSRAM: **Manage Fonts** downloads families such as Literata, Bitter, Noto Serif JP, BIZ UDMincho, Klee One, Noto Sans SC and Nanum Myeongjo as `.ttf` files (names end in `-TTF`), for reading at every size from 8 to 22 pt and as **UI Font**. Each row shows the format and the download size. See [docs/sd-card-fonts.md](docs/sd-card-fonts.md#truetype-families-from-google-fonts)
 - Japanese and Chinese interface language support
 - Hyphenation in 36 languages: English is built in, the other 35 are a small download offered when a book needs one. See [Guide §3.6.6](USER_GUIDE.md#366-reader)
 - Underline Dictionary Words (off by default): in Japanese and Chinese books, Word Lookup draws a line under every word the dictionary knows (beside it in vertical text). It is in Text Settings → LAYOUT for the Japanese and Chinese profiles. See [Guide §6.1](USER_GUIDE.md#61-word-lookup)
+- Tap Zones (touch devices): a 3×3 grid over the page where each cell has its own action, e.g. next page, bookmarks or text settings. By default only the centre does something: it opens the reader menu. See [Guide: Tap Zones](USER_GUIDE.md#tap-zones)
+- Reading Guidelines (off by default): a thin line under each line of text, or beside each column in vertical text. Turn it on in **Text Settings → STYLE**
+- Edge Swipes for Light (touch devices with a frontlight, off by default): while reading, slide a finger along the left edge of the screen for brightness and along the right edge for warmth. See [Guide §1](USER_GUIDE.md#control-center-and-frontlight)
 - Light Schedule (X4 Pro and other devices with a frontlight): the light turns gradually dimmer and warmer at night, at set times or from sunset to sunrise in your time zone, and can also switch itself on and off. See [Guide §1](USER_GUIDE.md#light-schedule)
 
 ## Setup

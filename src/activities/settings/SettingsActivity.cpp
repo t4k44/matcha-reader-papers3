@@ -99,9 +99,9 @@ bool showOnDevice(const SettingInfo& setting) {
   if (setting.valuePtr == &CrossPointSettings::fadingFix && !CrossPointSettings::fadingFixSupported()) return false;
   // Merged into the Text Settings screen.
   if (setting.category == StrId::STR_CAT_READER && setting.inTextSettings) return false;
-  // The per-direction gestures only apply while Touch Reader Controls is on.
-  if ((setting.valuePtr == &CrossPointSettings::pageTurnGesture ||
-       setting.valuePtr == &CrossPointSettings::previousPageGesture) &&
+  // The page swipes only apply while Touch Reader Controls is on.
+  if ((setting.valuePtr == &CrossPointSettings::nextPageSwipe ||
+       setting.valuePtr == &CrossPointSettings::prevPageSwipe) &&
       SETTINGS.touchReaderControls == CrossPointSettings::TOUCH_READER_OFF) {
     return false;
   }
@@ -154,6 +154,7 @@ SettingsSection sectionFor(const SettingInfo& setting) {
 bool belongsToControlsGroup(const SettingInfo& setting, ControlsGroup group) {
   const auto field = setting.valuePtr;
   const bool power = field == &CrossPointSettings::shortPwrBtn || field == &CrossPointSettings::powerUpAction ||
+                     field == &CrossPointSettings::powerDownAction ||
                      (setting.key && std::strcmp(setting.key, "doublePwrBtn") == 0);
   const bool menu = setting.key && std::strcmp(setting.key, "longPressMenuFunction") == 0;
   const bool shared = field == &CrossPointSettings::longPressButtonBehavior;
@@ -167,9 +168,9 @@ bool belongsToControlsGroup(const SettingInfo& setting, ControlsGroup group) {
       return shared || field == &CrossPointSettings::upperSideButtonAction ||
              field == &CrossPointSettings::lowerSideButtonAction;
     case ControlsGroup::Touch:
-      return field == &CrossPointSettings::touchReaderControls || field == &CrossPointSettings::pageTurnGesture ||
-             field == &CrossPointSettings::tiltPageTurn || field == &CrossPointSettings::previousPageGesture ||
-             field == &CrossPointSettings::showReaderMenu;
+      return field == &CrossPointSettings::touchReaderControls || field == &CrossPointSettings::nextPageSwipe ||
+             field == &CrossPointSettings::tiltPageTurn || field == &CrossPointSettings::prevPageSwipe ||
+             field == &CrossPointSettings::menuSwipeUp || field == &CrossPointSettings::edgeLightSwipes;
     case ControlsGroup::Root:
       return !belongsToControlsGroup(setting, ControlsGroup::Power) &&
              !belongsToControlsGroup(setting, ControlsGroup::Front) &&
@@ -253,6 +254,11 @@ void SettingsActivity::rebuildSettings() {
     } else if (controlsGroup == ControlsGroup::Front && canRemapFront) {
       addAction(section, StrId::STR_REMAP_FRONT_BUTTONS, SettingAction::RemapFrontButtons);
     }
+#if FREEINK_CAP_TOUCH
+    if (controlsGroup == ControlsGroup::Touch && BoardConfig::hasTouch()) {
+      addAction(section, StrId::STR_TAP_ZONES, SettingAction::TapZones);
+    }
+#endif
   }
   // The Home key's gestures lead the Shortcuts sub-screen.
   if (subCategory == StrId::STR_CAT_SHORTCUTS && BoardConfig::hasHomeKey()) {
@@ -509,11 +515,15 @@ void SettingsActivity::toggleSelectedSetting() {
     case SettingAction::StatsDayStart:
       editor.openDayStartPicker();
       break;
-    case SettingAction::SyncStats:
-      startActivityForResult(
-          std::make_unique<StatsSyncActivity>(renderer, mappedInput, StatsSyncActivity::Origin::Settings),
-          [](const ActivityResult&) { SETTINGS.saveToFile(); });
+    case SettingAction::SyncStats: {
+      auto activity = makeUniqueNoThrow<StatsSyncActivity>(renderer, mappedInput, StatsSyncActivity::Origin::Settings);
+      if (!activity) {
+        LOG_ERR("SETTINGS", "OOM: StatsSyncActivity");
+        return;
+      }
+      startActivityForResult(std::move(activity), [](const ActivityResult&) { SETTINGS.saveToFile(); });
       return;
+    }
     case SettingAction::Bluetooth: {
       auto activity = makeUniqueNoThrow<BleSettingsActivity>(renderer, mappedInput);
       if (!activity) {
@@ -523,10 +533,15 @@ void SettingsActivity::toggleSelectedSetting() {
       startActivityForResult(std::move(activity), [](const ActivityResult&) { SETTINGS.saveToFile(); });
       return;
     }
-    case SettingAction::TextSettings:
-      startActivityForResult(std::make_unique<TextProfileMenuActivity>(renderer, mappedInput),
-                             [this](const ActivityResult&) { rebuildSettings(); });
+    case SettingAction::TextSettings: {
+      auto activity = makeUniqueNoThrow<TextProfileMenuActivity>(renderer, mappedInput);
+      if (!activity) {
+        LOG_ERR("SETTINGS", "OOM: TextProfileMenuActivity");
+        return;
+      }
+      startActivityForResult(std::move(activity), [this](const ActivityResult&) { rebuildSettings(); });
       return;
+    }
     case SettingAction::HyphenationLanguages:
       if (auto activity = makeUniqueNoThrow<HyphenationLanguagesActivity>(renderer, mappedInput)) {
         startActivityForResult(std::move(activity), [](const ActivityResult&) {});
@@ -620,9 +635,7 @@ void SettingsActivity::buildScreen(UiScreen& screen) {
   // Pages with a help line (settingHelp) keep a band free for it.
   const bool hasHelp = subCategory == StrId::STR_DICTIONARY_SETTINGS || subCategory == StrId::STR_CAT_LIGHT_SCHEDULE;
   const int helpBand = hasHelp ? SettingRowEditor::helpBandHeight(renderer) : 0;
-  screen.setContentMarginFromScreen(fui::Insets{static_cast<int16_t>(metrics.topPadding + metrics.headerHeight), 0,
-                                                static_cast<int16_t>(metrics.buttonHintsHeight + helpBand), 0});
-  screen.spacer(static_cast<int16_t>(UITheme::gapBelowHeader()));
+  screen.setContentMarginFromScreen(fullWidthContentMargin(metrics.buttonHintsHeight + helpBand));
 
   // rowItems_ (label/actionValue) was built by rebuildRowItems(); only the
   // live value text needs refreshing here, by assigning into the existing
@@ -651,13 +664,12 @@ void SettingsActivity::buildScreen(UiScreen& screen) {
     }
   }
 
-  fui::ListProps props;
+  fui::ListProps props = makeListProps();
   props.items = rowItems_.data();
   props.count = static_cast<uint16_t>(rowItems_.size());
   props.action = ACTION_ROW;
-  props.inputMask = fui::InputTouch;  // physical buttons stay in loop()
-  props.valueInset = 8;               // air between the value and the row edge
-  applySwitchStyle(props);            // pill switches, as everywhere else
+  props.valueInset = 8;     // air between the value and the row edge
+  applySwitchStyle(props);  // pill switches, as everywhere else
   // Touch uses the standard list sizing, as in Bluetooth; buttons keep compact labels.
   // maxLines also marks smallText as explicit so the list does not replace it with bodyText.
   props.labelText = mappedInput.hasTouch() ? screen.theme().bodyText : screen.theme().smallText;

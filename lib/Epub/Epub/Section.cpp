@@ -3,9 +3,7 @@
 #include <ComplexShaper.h>
 #include <FontCacheManager.h>
 #include <GfxRenderer.h>
-#include <HalMemory.h>
 #include <HalStorage.h>
-#include <InflateStream.h>
 #include <Logging.h>
 #include <Memory.h>
 #include <Serialization.h>
@@ -13,83 +11,17 @@
 #include <algorithm>
 #include <optional>
 
+#include "Epub/AnchorTable.h"
+#include "Epub/BestEffortMark.h"
+#include "Epub/ChapterSource.h"
 #include "Epub/FootnoteHrefIo.h"
+#include "Epub/FootnoteTableIo.h"
 #include "Epub/RubyGlossary.h"
 #include "Epub/css/CssParser.h"
 #include "Page.h"
-
-namespace {
-// Stream an (X)HTML file and collect its distinct class-attribute tokens (case-insensitive,
-// bounded). Rolling prefix matching handles `class="` split across read-chunk boundaries.
-// Used to filter the CSS cache load down to the chapter's actual vocabulary.
-void collectHtmlClasses(const std::string& path, std::vector<std::string>& out, const size_t maxOut) {
-  out.clear();
-  HalFile f;
-  if (!HalStorage::getInstance().openFileForRead("SCT", path, f)) return;
-  constexpr char NEEDLE[] = "class=\"";
-  constexpr size_t NLEN = sizeof(NEEDLE) - 1;
-  constexpr size_t READ_CHUNK = 512;
-  // Heap, not stack: 512 bytes is twice the project's stack-local ceiling, and this
-  // runs on the ActivityManagerRender task, which also carries full page rendering
-  // (GfxRenderer, font cache, SD I/O) in the same 8 KB. A crash dump from a chapter
-  // build showed this buffer's contents live on that stack.
-  auto buf = makeUniqueNoThrow<uint8_t[]>(READ_CHUNK);
-  if (!buf) {
-    LOG_ERR("SCT", "OOM: %u bytes for class scan", static_cast<unsigned>(READ_CHUNK));
-    return;  // out stays empty: the caller then loads the CSS cache unfiltered, as before
-  }
-  size_t matched = 0;
-  bool inValue = false;
-  std::string token;
-  auto commit = [&]() {
-    if (token.empty()) return;
-    for (const auto& u : out) {
-      if (u.size() == token.size() && strcasecmp(u.c_str(), token.c_str()) == 0) {
-        token.clear();
-        return;
-      }
-    }
-    if (out.size() < maxOut) out.push_back(token);
-    token.clear();
-  };
-  // Signed: HalFile::read() returns -1 on a read error, and an unsigned n would turn
-  // that into 0xFFFFFFFF -- passing the `> 0` test and sending the inner loop 4 GB
-  // past a 512-byte buffer.
-  int n;
-  while ((n = f.read(buf.get(), READ_CHUNK)) > 0 && out.size() < maxOut) {
-    for (int i = 0; i < n; i++) {
-      const char c = static_cast<char>(buf[i]);
-      if (inValue) {
-        if (c == '"') {
-          commit();
-          inValue = false;
-        } else if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
-          commit();
-        } else if (token.size() < 48) {
-          token.push_back(c);
-        }
-        continue;
-      }
-      if (c == NEEDLE[matched]) {
-        matched++;
-        if (matched == NLEN) {
-          inValue = true;
-          matched = 0;
-        }
-      } else {
-        matched = (c == NEEDLE[0]) ? 1 : 0;
-      }
-    }
-  }
-  if (n < 0) {
-    // A partial list is worse than none: the caller filters the CSS cache on it, so
-    // missing classes drop rules and the chapter gets cached UNSTYLED -- one bad read
-    // frozen into a permanent layout. Fall back to unfiltered, as the OOM path does.
-    LOG_ERR("SCT", "class scan read failed, discarding partial list: %s", path.c_str());
-    out.clear();
-  }
-}
-}  // namespace
+#include "PageReadHeap.h"
+#include "SectionHeader.h"
+#include "TocAnchors.h"
 #include "hyphenation/Hyphenator.h"
 #include "parsers/ChapterHtmlSlimParser.h"
 
@@ -325,7 +257,37 @@ namespace {
 //       dash's line. Lines move. The framing is unchanged.
 // v122: text-transform changes the case of Latin, Greek and Cyrillic letters, not only ASCII.
 //       Words change. The framing is unchanged.
-constexpr uint8_t SECTION_FILE_VERSION = 126;
+// v127: upstream merge (their v81): Arabic ae (U+06D5) joins the letter before it. Words change. The
+//       framing is unchanged.
+// v128: text after hidden furigana stays, a list keeps its numbers after a hidden list inside it, tag
+//       names ignore case, a block's own direction wins over the body's, character spacing stays inside
+//       the right edge, and words joined by no-break spaces fill their lines. Lines move. The framing is
+//       unchanged.
+// v129: character spacing no longer grows down a long paragraph, joined parts without a no-break space
+//       fill their lines too, and a reading after hidden furigana sits over its own base. Lines move. The
+//       framing is unchanged.
+// v130: a numbered list follows its start attribute and an item its value attribute. Binary layout unchanged.
+// v131: attribute names in capitals (CLASS=, STYLE=, ID=, HREF=, SRC=) are read, and Japanese and Chinese
+//       list-style-types show their own numbers. Binary layout unchanged.
+// v132: class names in single quotes (class='x') take their CSS rules. Letter and roman list styles show their
+//       own markers. white-space: pre-line breaks lines at source line ends. Binary layout unchanged.
+// v133: under white-space: pre or pre-wrap a line end in a table is a space. Binary layout unchanged.
+// v134: small caps in a font drawn at a fixed scale (built-in 16 and 18 pt) take the width of their capitals.
+//       Lines move. Binary layout unchanged.
+// v135: a character the font lacks takes the width it has in the font that draws it. Lines move. The font key
+//       also covers the companion font of a reader font without Latin letters. Binary layout unchanged.
+// v136: a drop cap stores whether its letter starts the first word of the text ("T" + "HE") or is a word of its
+//       own ("A man"), one byte after the drop cap's style. Letter spacing counts once for every character:
+//       lines move. The tap areas of links lie on their words with furigana off and beside enlarged words.
+//       An inline-block box holds an enlarged last word.
+// v137: a chapter with over 64 class names, or one longer than 48 characters, keeps the CSS rules of all its
+//       classes. Lines move. Binary layout unchanged.
+// v138: printed page numbers in table cells, and pictures marked as one, are left out. A hidden element with others
+//       inside it no longer splits the word before it. Lines and text offsets move. Binary layout unchanged.
+// v139: a picture is a gaiji when "gaiji" is a word of its own in its class (gaiji, gaiji-line, img_gaiji), as in
+//       vertical text. Binary layout unchanged.
+// v140: a line of a heading or a table is marked (TextBlock flags bit 3): it gets no reading guideline.
+constexpr uint8_t SECTION_FILE_VERSION = 140;
 // Written into the version field while a build is in progress; patched to
 // SECTION_FILE_VERSION only when the build is finalized. An abandoned /
 // crash-interrupted .bin therefore carries version 0, which loadSectionFile rejects
@@ -343,11 +305,47 @@ constexpr uint8_t SECTION_FILE_INCOMPLETE_VERSION = 0;
 // only fails (noisily, via the block-decode error path) when a page is loaded.
 // Derived so the pairing can't be forgotten: 0xFE for v28, 0xFD for v29, ...
 constexpr uint8_t SECTION_FILE_PARTIAL_VERSION = 0xFE - (SECTION_FILE_VERSION - 28);
-constexpr uint32_t HEADER_SIZE =
-    sizeof(uint8_t) + sizeof(int) + sizeof(float) + sizeof(bool) + sizeof(uint8_t) + sizeof(uint16_t) +
-    sizeof(uint16_t) + sizeof(uint16_t) + sizeof(bool) + sizeof(bool) + sizeof(uint8_t) + sizeof(bool) + sizeof(bool) +
-    sizeof(bool) + sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t) +
-    sizeof(int8_t) + sizeof(uint8_t) + sizeof(uint8_t) + sizeof(uint8_t) + sizeof(uint32_t);
+static_assert(SECTION_FILE_PARTIAL_VERSION != SECTION_FILE_VERSION, "A partial file would pass as a whole one");
+
+// The layout values of the header, in file order (see SectionHeader.h).
+template <typename Visit>
+constexpr void visitHeaderFields(const ReaderRenderSpec& spec, const bool hyphenationPatterns, Visit& visit) {
+  visit("fontId", spec.fontId);
+  visit("lineCompression", spec.lineCompression);
+  visit("extraParagraphSpacing", spec.extraParagraphSpacing);
+  visit("paragraphIndentSpaces", spec.paragraphIndentSpaces);
+  visit("paragraphAlignment", spec.paragraphAlignment);
+  visit("viewportWidth", spec.viewportWidth);
+  visit("viewportHeight", spec.viewportHeight);
+  visit("hyphenation", spec.hyphenationEnabled);
+  visit("embeddedStyle", spec.embeddedStyle);
+  visit("imageRendering", spec.imageRendering);
+  visit("focusReading", spec.focusReadingEnabled);
+  visit("honorBookInsets", spec.honorBookInsets);
+  visit("furigana", furiganaCacheByte(spec));
+  visit("characterSpacing", spec.characterSpacing);
+  visit("wordSpacing", spec.wordSpacingPercent);
+  // Patterns change the layout, and a pack can be installed (or fail to load) after a build.
+  visit("hyphenationPatterns", hyphenationPatterns);
+  visit("extraFonts", spec.extraFontsKey());
+}
+
+constexpr uint32_t headerFieldBytes() {
+  section_header::Size size;
+  visitHeaderFields(ReaderRenderSpec{}, false, size);
+  return size.bytes;
+}
+
+// After the version and the layout values: the u16 page count, then a u32 file offset for each table behind the
+// pages. All are 0 until the tables are written.
+constexpr uint32_t PAGE_COUNT_SLOT = sizeof(SECTION_FILE_VERSION) + headerFieldBytes();
+constexpr uint32_t PAGE_LUT_SLOT = PAGE_COUNT_SLOT + sizeof(uint16_t);
+constexpr uint32_t ANCHOR_MAP_SLOT = PAGE_LUT_SLOT + sizeof(uint32_t);
+constexpr uint32_t PARAGRAPH_LUT_SLOT = ANCHOR_MAP_SLOT + sizeof(uint32_t);
+constexpr uint32_t LIST_ITEM_LUT_SLOT = PARAGRAPH_LUT_SLOT + sizeof(uint32_t);
+constexpr uint32_t VISIBLE_LUT_SLOT = LIST_ITEM_LUT_SLOT + sizeof(uint32_t);
+constexpr uint32_t HEADER_SIZE = VISIBLE_LUT_SLOT + sizeof(uint32_t);
+static_assert(HEADER_SIZE == 51, "The header changed: raise SECTION_FILE_VERSION");
 }  // namespace
 
 // Out-of-line so the unique_ptr<ChapterHtmlSlimParser> in BuildContext can be
@@ -390,37 +388,11 @@ void Section::writeSectionFileHeader(const ReaderRenderSpec& spec) {
     LOG_DBG("SCT", "File not open for writing header");
     return;
   }
-  static_assert(
-      HEADER_SIZE == sizeof(SECTION_FILE_VERSION) + sizeof(spec.fontId) + sizeof(spec.lineCompression) +
-                         sizeof(spec.extraParagraphSpacing) + sizeof(spec.paragraphIndentSpaces) +
-                         sizeof(spec.paragraphAlignment) + sizeof(spec.viewportWidth) + sizeof(spec.viewportHeight) +
-                         sizeof(pageCount) + sizeof(spec.hyphenationEnabled) + sizeof(spec.embeddedStyle) +
-                         sizeof(spec.imageRendering) + sizeof(spec.focusReadingEnabled) + sizeof(spec.honorBookInsets) +
-                         sizeof(spec.furiganaEnabled) + sizeof(spec.characterSpacing) +
-                         sizeof(spec.wordSpacingPercent) + sizeof(uint8_t) + sizeof(spec.bookFontsSignature) +
-                         sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t),
-      "Header size mismatch");
   // Written as the incomplete sentinel; finalizeBuild() patches it to
   // SECTION_FILE_VERSION as the last step, committing the file.
   serialization::writePod(file, SECTION_FILE_INCOMPLETE_VERSION);
-  serialization::writePod(file, spec.fontId);
-  serialization::writePod(file, spec.lineCompression);
-  serialization::writePod(file, spec.extraParagraphSpacing);
-  serialization::writePod(file, spec.paragraphIndentSpaces);
-  serialization::writePod(file, spec.paragraphAlignment);
-  serialization::writePod(file, spec.viewportWidth);
-  serialization::writePod(file, spec.viewportHeight);
-  serialization::writePod(file, spec.hyphenationEnabled);
-  serialization::writePod(file, spec.embeddedStyle);
-  serialization::writePod(file, spec.imageRendering);
-  serialization::writePod(file, spec.focusReadingEnabled);
-  serialization::writePod(file, spec.honorBookInsets);
-  serialization::writePod(file, furiganaCacheByte(spec));
-  serialization::writePod(file, spec.characterSpacing);
-  serialization::writePod(file, spec.wordSpacingPercent);
-  // Patterns change the layout, and a pack can be installed (or fail to load) after a build.
-  serialization::writePod(file, static_cast<uint8_t>(Hyphenator::hasPatterns()));
-  serialization::writePod(file, spec.bookFontsSignature);
+  section_header::Writer writer{file};
+  visitHeaderFields(spec, Hyphenator::hasPatterns(), writer);
   serialization::writePod(file, pageCount);  // Placeholder for page count (will be initially 0, patched later)
   serialization::writePod(file, static_cast<uint32_t>(0));  // Placeholder for LUT offset (patched later)
   serialization::writePod(file, static_cast<uint32_t>(0));  // Placeholder for anchor map offset (patched later)
@@ -429,136 +401,70 @@ void Section::writeSectionFileHeader(const ReaderRenderSpec& spec) {
   serialization::writePod(file, static_cast<uint32_t>(0));  // Placeholder for visible-offset LUT (patched later)
 }
 
-bool Section::loadSectionFile(const ReaderRenderSpec& spec) {
+bool Section::loadSectionFile(const ReaderRenderSpec& spec, const bool retryDegraded) {
+  return section_header::withRetry([&](bool& cardFailed) { return readSectionFile(spec, retryDegraded, cardFailed); });
+}
+
+bool Section::readSectionFile(const ReaderRenderSpec& spec, const bool retryDegraded, bool& cardFailed) {
+  cardFailed = false;
+  // A build in the background has released the fonts, so its own figure could be out of reach for an open. The
+  // smallest block that loads all styles stands in for it.
+  lastLoadMaxAlloc_ = retryDegraded ? ESP.getMaxAllocHeap() : chapter_css::MIN_LARGEST_BLOCK;
+  if (retryDegraded) oldPages_.recover();
   // Missing cache file is the normal case for unbuilt chapters (the book-progress counter
   // probes every spine per page turn) -- check silently instead of logging per probe.
   if (!Storage.exists(filePath.c_str())) return false;
+  // Saved with only some of its styles: laid out again once there is clearly more room than that build had. Also a
+  // partial file, whose pages would not match those of a styled build that goes on from it.
+  if (retryDegraded && best_effort_mark::worthRetry("SCT", filePath, lastLoadMaxAlloc_) &&
+      oldPages_.setAside(lastLoadMaxAlloc_))
+    return false;
   if (!Storage.openFileForRead("SCT", filePath, file)) {
+    cardFailed = true;
     return false;
   }
 
-  // Match parameters
-  bool filePartial = false;
-  {
-    uint8_t version;
-    serialization::readPod(file, version);
-    if (version != SECTION_FILE_VERSION && version != SECTION_FILE_PARTIAL_VERSION) {
+  // The header check makes sure that the file is long enough for the reads below, so one that fails is a card error,
+  // which can pass. The cache may be fine and stays.
+  const auto cardError = [&](const char* what) {
+    file.close();
+    LOG_ERR("SCT", "Card error at the %s of the cache", what);
+    pageCount = 0;
+    cardFailed = true;
+    return false;
+  };
+
+  uint8_t version;
+  switch (section_header::read(
+      file, "SCT", HEADER_SIZE, version,
+      [](const uint8_t v) { return v == SECTION_FILE_VERSION || v == SECTION_FILE_PARTIAL_VERSION; },
+      [&](section_header::Check& check) {
+        // The header records whether the language's patterns loaded.
+        Hyphenator::setPreferredLanguage(epub->getLanguage(), spec.hyphenationEnabled);
+        visitHeaderFields(spec, Hyphenator::hasPatterns(), check);
+      })) {
+    case section_header::ReadResult::Ok:
+      break;
+    case section_header::ReadResult::CardError:
+      return cardError("header");
+    case section_header::ReadResult::Unusable:
       // Explicit close() required: member variable persists beyond function scope
       file.close();
-      LOG_ERR("SCT", "Deserialization failed: Unknown version %u", version);
       clearCache();
       return false;
-    }
-    filePartial = (version == SECTION_FILE_PARTIAL_VERSION);
-
-    int fileFontId;
-    uint16_t fileViewportWidth, fileViewportHeight;
-    float fileLineCompression;
-    bool fileExtraParagraphSpacing;
-    uint8_t fileParagraphIndentSpaces;
-    uint8_t fileParagraphAlignment;
-    bool fileHyphenationEnabled;
-    bool fileEmbeddedStyle;
-    uint8_t fileImageRendering;
-    bool fileFocusReadingEnabled;
-    bool fileHonorBookInsets;
-    uint8_t fileFurigana;
-    int8_t fileCharacterSpacing;
-    uint8_t fileWordSpacingPercent;
-    uint8_t fileHyphenationPatterns;
-    uint32_t fileBookFontsSignature;
-    serialization::readPod(file, fileFontId);
-    serialization::readPod(file, fileLineCompression);
-    serialization::readPod(file, fileExtraParagraphSpacing);
-    serialization::readPod(file, fileParagraphIndentSpaces);
-    serialization::readPod(file, fileParagraphAlignment);
-    serialization::readPod(file, fileViewportWidth);
-    serialization::readPod(file, fileViewportHeight);
-    serialization::readPod(file, fileHyphenationEnabled);
-    serialization::readPod(file, fileEmbeddedStyle);
-    serialization::readPod(file, fileImageRendering);
-    serialization::readPod(file, fileFocusReadingEnabled);
-    serialization::readPod(file, fileHonorBookInsets);
-    serialization::readPod(file, fileFurigana);
-    serialization::readPod(file, fileCharacterSpacing);
-    serialization::readPod(file, fileWordSpacingPercent);
-    serialization::readPod(file, fileHyphenationPatterns);
-    serialization::readPod(file, fileBookFontsSignature);
-    Hyphenator::setPreferredLanguage(epub->getLanguage(), spec.hyphenationEnabled);
-    const uint8_t hyphenationPatterns = Hyphenator::hasPatterns() ? 1 : 0;
-
-    if (spec.fontId != fileFontId || spec.lineCompression != fileLineCompression ||
-        spec.extraParagraphSpacing != fileExtraParagraphSpacing ||
-        spec.paragraphIndentSpaces != fileParagraphIndentSpaces || spec.paragraphAlignment != fileParagraphAlignment ||
-        spec.viewportWidth != fileViewportWidth || spec.viewportHeight != fileViewportHeight ||
-        spec.hyphenationEnabled != fileHyphenationEnabled || spec.embeddedStyle != fileEmbeddedStyle ||
-        spec.imageRendering != fileImageRendering || spec.focusReadingEnabled != fileFocusReadingEnabled ||
-        spec.honorBookInsets != fileHonorBookInsets || furiganaCacheByte(spec) != fileFurigana ||
-        spec.characterSpacing != fileCharacterSpacing || spec.wordSpacingPercent != fileWordSpacingPercent ||
-        spec.bookFontsSignature != fileBookFontsSignature || hyphenationPatterns != fileHyphenationPatterns) {
-      // Name the field(s). A mismatch here throws the whole chapter away and rebuilds it, and on a
-      // build long enough to be SUSPENDED (which persists a partial) an unexplained rejection is
-      // indistinguishable from an infinite rebuild loop -- reported in #209 as the orientation
-      // flip "indexing" three times, with the persisted page count going 164 -> 138 -> 126 as each
-      // restart discarded work it already had. Which field disagrees is the whole diagnosis, and
-      // it cost nothing to record.
-      char why[224];
-      size_t at = 0;
-      const auto note = [&](const char* name, const long long want, const long long got) {
-        if (at + 1 >= sizeof(why)) return;
-        const int n = snprintf(why + at, sizeof(why) - at, "%s %lld!=%lld ", name, want, got);
-        if (n > 0) at += static_cast<size_t>(n) < sizeof(why) - at ? static_cast<size_t>(n) : sizeof(why) - at - 1;
-      };
-      if (spec.fontId != fileFontId) note("fontId", spec.fontId, fileFontId);
-      if (spec.lineCompression != fileLineCompression) {
-        if (at + 1 < sizeof(why)) {
-          const int n = snprintf(why + at, sizeof(why) - at, "lineCompression %.3f!=%.3f ",
-                                 static_cast<double>(spec.lineCompression), static_cast<double>(fileLineCompression));
-          if (n > 0) at += static_cast<size_t>(n) < sizeof(why) - at ? static_cast<size_t>(n) : sizeof(why) - at - 1;
-        }
-      }
-      if (spec.extraParagraphSpacing != fileExtraParagraphSpacing)
-        note("extraParagraphSpacing", spec.extraParagraphSpacing, fileExtraParagraphSpacing);
-      if (spec.paragraphAlignment != fileParagraphAlignment)
-        note("paragraphAlignment", spec.paragraphAlignment, fileParagraphAlignment);
-      if (spec.viewportWidth != fileViewportWidth) note("viewportWidth", spec.viewportWidth, fileViewportWidth);
-      if (spec.viewportHeight != fileViewportHeight) note("viewportHeight", spec.viewportHeight, fileViewportHeight);
-      if (spec.hyphenationEnabled != fileHyphenationEnabled)
-        note("hyphenation", spec.hyphenationEnabled, fileHyphenationEnabled);
-      if (spec.embeddedStyle != fileEmbeddedStyle) note("embeddedStyle", spec.embeddedStyle, fileEmbeddedStyle);
-      if (spec.imageRendering != fileImageRendering) note("imageRendering", spec.imageRendering, fileImageRendering);
-      if (spec.focusReadingEnabled != fileFocusReadingEnabled)
-        note("focusReading", spec.focusReadingEnabled, fileFocusReadingEnabled);
-      if (spec.honorBookInsets != fileHonorBookInsets)
-        note("honorBookInsets", spec.honorBookInsets, fileHonorBookInsets);
-      if (furiganaCacheByte(spec) != fileFurigana) note("furigana", furiganaCacheByte(spec), fileFurigana);
-      if (spec.characterSpacing != fileCharacterSpacing)
-        note("characterSpacing", spec.characterSpacing, fileCharacterSpacing);
-      if (spec.wordSpacingPercent != fileWordSpacingPercent)
-        note("wordSpacing", spec.wordSpacingPercent, fileWordSpacingPercent);
-      if (spec.bookFontsSignature != fileBookFontsSignature)
-        note("bookFonts", spec.bookFontsSignature, fileBookFontsSignature);
-      if (hyphenationPatterns != fileHyphenationPatterns)
-        note("hyphenationPatterns", hyphenationPatterns, fileHyphenationPatterns);
-      why[at] = '\0';
-      file.close();
-      LOG_ERR("SCT", "Cache rejected (%s): want!=file %s", filePartial ? "partial" : "complete", why);
-      clearCache();
-      return false;
-    }
   }
+  const bool filePartial = version == SECTION_FILE_PARTIAL_VERSION;
 
-  serialization::readPod(file, pageCount);
+  if (!serialization::readPod(file, pageCount)) return cardError("page count");
 
   if (filePartial) {
     // A partial's pageCount is the watermark of a suspended build. Read the watermark
     // trailer (appended after the visible-offset LUT) so estimatedTotalPages can extrapolate.
     uint32_t liLutOffset = 0;
-    file.seek(HEADER_SIZE - sizeof(uint32_t) * 2);
-    serialization::readPod(file, liLutOffset);
     uint32_t visibleLutOffset = 0;
-    file.seek(HEADER_SIZE - sizeof(uint32_t));
-    serialization::readPod(file, visibleLutOffset);
+    if (!file.seek(LIST_ITEM_LUT_SLOT) || !serialization::readPods(file, liLutOffset, visibleLutOffset)) {
+      return cardError("table offsets");
+    }
     const uint32_t trailerOffset = visibleLutOffset + static_cast<uint32_t>(pageCount) * sizeof(uint32_t);
     const bool trailerValid = pageCount > 0 && liLutOffset >= HEADER_SIZE && visibleLutOffset > liLutOffset &&
                               trailerOffset + 2 * sizeof(uint32_t) <= file.size();
@@ -569,9 +475,9 @@ bool Section::loadSectionFile(const ReaderRenderSpec& spec) {
       pageCount = 0;
       return false;
     }
-    file.seek(trailerOffset);
-    serialization::readPod(file, partialBytesConsumed_);
-    serialization::readPod(file, partialTotalBytes_);
+    if (!file.seek(trailerOffset) || !serialization::readPods(file, partialBytesConsumed_, partialTotalBytes_)) {
+      return cardError("progress of the build");
+    }
     partial_ = true;
     partialPageCount_ = pageCount;
   }
@@ -580,12 +486,13 @@ bool Section::loadSectionFile(const ReaderRenderSpec& spec) {
   readableChars = 0;
   if (!filePartial) {
     uint32_t visibleLutOffset = 0;
-    file.seek(HEADER_SIZE - sizeof(uint32_t));
-    serialization::readPod(file, visibleLutOffset);
-    if (visibleLutOffset >= HEADER_SIZE + 2 * sizeof(uint32_t) && visibleLutOffset <= file.size()) {
-      file.seek(visibleLutOffset - 2 * sizeof(uint32_t));
-      serialization::readPod(file, visibleChars);
-      serialization::readPod(file, readableChars);
+    if (!file.seek(VISIBLE_LUT_SLOT) || !serialization::readPod(file, visibleLutOffset)) {
+      return cardError("table offsets");
+    }
+    if (visibleLutOffset >= HEADER_SIZE + 2 * sizeof(uint32_t) && visibleLutOffset <= file.size() &&
+        (!file.seek(visibleLutOffset - 2 * sizeof(uint32_t)) ||
+         !serialization::readPods(file, visibleChars, readableChars))) {
+      return cardError("text length");
     }
   }
 
@@ -604,6 +511,7 @@ bool Section::loadSectionFile(const ReaderRenderSpec& spec) {
 
 // Your updated class method (assuming you are using the 'SD' object, which is a wrapper for a specific filesystem)
 bool Section::clearCache() const {
+  oldPages_.cacheCleared();
   const std::string tmpBin = binTmpPath();
   if (Storage.exists(tmpBin.c_str())) {
     Storage.remove(tmpBin.c_str());
@@ -638,6 +546,12 @@ bool Section::startBuild(const ReaderRenderSpec& spec, const std::function<void(
     LOG_ERR("SCT", "startBuild called while a build is already active");
     return false;
   }
+  if (beginBuild(spec, popupFn)) return true;
+  oldPages_.buildFailed();
+  return false;
+}
+
+bool Section::beginBuild(const ReaderRenderSpec& spec, const std::function<void()>& popupFn) {
   // Reclaim rebuildable font caches before CSS and layout allocations. Upstream calls
   // releaseSdFontCaches() here; this fork renamed and widened that to releaseAllFontMemory(),
   // which additionally surrenders the FontDecompressor glyph slab (~24KB) -- strictly more of
@@ -650,6 +564,8 @@ bool Section::startBuild(const ReaderRenderSpec& spec, const std::function<void(
   // Pages from a loaded partial stay readable (from filePath) while this build writes
   // to the tmp .bin, so availability never drops below the partial's watermark.
   pageCount = partial_ ? partialPageCount_ : 0;
+  // A build that goes on from a partial file can start long after the load, with less memory.
+  lastLoadMaxAlloc_ = std::min<uint32_t>(lastLoadMaxAlloc_, ESP.getMaxAllocHeap());
 
   // Remove a stale tmp .bin from a crash-interrupted build; this build recreates it.
   {
@@ -660,9 +576,6 @@ bool Section::startBuild(const ReaderRenderSpec& spec, const std::function<void(
   }
 
   const auto localPath = epub->getSpineItem(spineIndex).href;
-  const auto htmlDir = epub->getCachePath() + "/html";
-  const auto htmlPath = htmlDir + "/" + std::to_string(spineIndex) + ".html";
-  const auto tmpHtmlPath = htmlDir + "/.tmp_" + std::to_string(spineIndex) + ".html";
 
   // Create cache directory if it doesn't exist
   {
@@ -670,82 +583,11 @@ bool Section::startBuild(const ReaderRenderSpec& spec, const std::function<void(
     Storage.mkdir(sectionsDir.c_str());
   }
 
-  // Reuse the previously unzipped HTML if we already have it. The unzipped HTML is keyed only on the
-  // book (it lives in the per-book cache dir), not on render settings, so it survives the invalidation
-  // that wipes the layout (.bin) caches when font/margin/orientation change -- rebuilds then skip zip
-  // inflation entirely. It's promoted by an atomic rename as soon as the inflate succeeds (below), so
-  // even a window-only giant spine -- whose .bin never finalizes -- still caches its HTML, letting a
-  // reopen skip the multi-second inflate. If htmlPath exists it is known-complete.
-  const bool reusedHtml = Storage.exists(htmlPath.c_str());
-  bool htmlCached = reusedHtml;
-  if (reusedHtml) {
-    LOG_DBG("SCT", "Reusing cached HTML %s", htmlPath.c_str());
-  } else {
-    Storage.mkdir(htmlDir.c_str());
+  // Shared with the vertical build and kept when the layout changes, so a relayout skips the inflate.
+  ChapterHtml html;
+  if (!chapter_source::openHtml(html, "SCT", *epub, spineIndex, renderer)) return false;
 
-    // Retry logic for SD card timing issues
-    bool streamed = false;
-    uint32_t fileSize = 0;
-    for (int attempt = 0; attempt < 3 && !streamed; attempt++) {
-      if (attempt > 0) {
-        LOG_DBG("SCT", "Retrying stream (attempt %d)...", attempt + 1);
-        delay(50);  // Brief delay before retry
-      }
-
-      // Remove any incomplete file from previous attempt before retrying
-      if (Storage.exists(tmpHtmlPath.c_str())) {
-        Storage.remove(tmpHtmlPath.c_str());
-      }
-
-      HalFile tmpHtml;
-      if (!Storage.openFileForWrite("SCT", tmpHtmlPath, tmpHtml)) {
-        continue;
-      }
-      // Larger chunks mean far fewer SD writes inflating the HTML; a 1KB chunk turned a 584KB
-      // single-spine novel into ~570 tiny writes (multi-second). 8KB keeps the transient buffers
-      // small while cutting the write count 8x.
-      {
-        // No block for the 32KB inflate window: lend the framebuffer to InflateStream, as the
-        // vertical build does. The page stays on the panel; the loan marks the buffer stale.
-        std::optional<GfxRenderer::FrameBufferLoan> loan;
-        if ((HalMemory::largestBlockFor(INFLATE_HEAP_NEEDED) < INFLATE_HEAP_NEEDED ||
-             HalMemory::largestBlockFor(InflateStream::stateBytes()) < InflateStream::stateBytes()) &&
-            renderer.hasFrameBuffer())
-          loan.emplace(renderer);
-        streamed = epub->readItemContentsToStream(localPath, tmpHtml, 8192);
-      }
-      fileSize = tmpHtml.size();
-      // Explicitly close() file before calling Storage.remove()
-      tmpHtml.close();
-
-      // If streaming failed, remove the incomplete file immediately
-      if (!streamed && Storage.exists(tmpHtmlPath.c_str())) {
-        Storage.remove(tmpHtmlPath.c_str());
-        LOG_DBG("SCT", "Removed incomplete temp file after failed attempt");
-      }
-    }
-
-    if (!streamed) {
-      LOG_ERR("SCT", "Failed to stream item contents to temp file after retries");
-      return false;
-    }
-
-    LOG_DBG("SCT", "Streamed temp HTML to %s (%d bytes)", tmpHtmlPath.c_str(), fileSize);
-
-    // Promote to the persistent HTML cache immediately -- the inflate is complete and the bytes are
-    // valid regardless of whether the layout build finishes, so reopening (even a window-only spine
-    // that never finalizes its .bin) skips re-inflation. If the rename fails we just parse the temp.
-    if (Storage.rename(tmpHtmlPath.c_str(), htmlPath.c_str())) {
-      htmlCached = true;
-    } else {
-      LOG_DBG("SCT", "Failed to promote HTML cache; parsing from temp");
-    }
-  }
-
-  if (!Storage.openFileForWrite("SCT", binTmpPath(), file)) {
-    if (!reusedHtml) Storage.remove(tmpHtmlPath.c_str());
-    return false;
-  }
+  if (!Storage.openFileForWrite("SCT", binTmpPath(), file)) return false;
   // Before the header, which records whether the language's patterns loaded.
   Hyphenator::setPreferredLanguage(epub->getLanguage(), spec.hyphenationEnabled);
   // Header is written with the incomplete-version sentinel; finalizeBuild() commits it.
@@ -756,80 +598,27 @@ bool Section::startBuild(const ReaderRenderSpec& spec, const std::function<void(
     LOG_ERR("SCT", "OOM: BuildContext");
     file.close();
     Storage.remove(binTmpPath().c_str());
-    if (!reusedHtml) Storage.remove(tmpHtmlPath.c_str());
     return false;
   }
-  // htmlCached == "htmlPath is the live cache" (reused, or just promoted). finalizeBuild/abandonBuild
-  // then leave the cached HTML alone; only an un-promoted temp (rename failed) is theirs to clean up.
-  ctx->reusedHtml = htmlCached;
-  ctx->htmlPath = htmlPath;
-  ctx->tmpHtmlPath = tmpHtmlPath;
-  ctx->parsePath = htmlCached ? htmlPath : tmpHtmlPath;
+  ctx->html = std::move(html);
 
   // Derive the content base directory and image cache path prefix for the parser
-  const size_t lastSlash = localPath.find_last_of('/');
-  ctx->contentBase = (lastSlash != std::string::npos) ? localPath.substr(0, lastSlash + 1) : "";
+  ctx->contentBase = chapter_source::folderOf(localPath);
   ctx->imageBasePath = epub->getCachePath() + "/img_" + std::to_string(spineIndex) + "_";
 
-  if (spec.embeddedStyle) {
-    ctx->cssParser = epub->getCssParser();
-    if (ctx->cssParser) {
-      // The rule map needs tens of KB of small allocations; mid-session the font caches
-      // usually hold the largest blocks. Release them first (they reload lazily) instead of
-      // letting the load abort and the build retry forever.
-      if (ESP.getMaxAllocHeap() < 64 * 1024) {
-        if (auto* fcm = renderer.getFontCacheManager()) {
-          LOG_INF("SCT", "Low heap before CSS load (maxAlloc=%u); releasing font memory", ESP.getMaxAllocHeap());
-          fcm->releaseAllFontMemory();
-        }
-      }
-      // Load only the rules this chapter can actually use: the HTML is already on disk, so
-      // scan its class attributes and filter the cache load on them. The full EBPAJ table
-      // (observed at the 1500-rule cap) cannot fit mid-session; a chapter's own vocabulary is
-      // a few dozen classes.
-      std::vector<std::string> usedClasses;
-      collectHtmlClasses(ctx->parsePath, usedClasses, 64);
-      LOG_DBG("SCT", "%u distinct classes in chapter html", static_cast<unsigned>(usedClasses.size()));
-      // ...and only the stylesheets it links: rules from a stylesheet meant for other pages (an
-      // image page's centred body) must not apply here.
-      const CssParser::StylesheetFilter stylesheets = epub->stylesheetFilterFor(ctx->parsePath, localPath);
-      if (!ctx->cssParser->loadFromCache(&usedClasses, &stylesheets)) {
-        LOG_ERR("SCT", "Failed to load CSS from cache");
-        // Low heap is the one failure where retrying can succeed: the cache file is VALID, the
-        // rule table just doesn't fit right now. Building anyway would persist this chapter
-        // UNSTYLED as a valid section -- permanent wrong layout. Abort; the next open retries.
-        // A genuinely missing/absent cache (flag false) still builds unstyled, as before.
-        if (ctx->cssParser->cacheLoadFailedForHeap()) {
-          LOG_ERR("SCT", "CSS cache didn't fit in heap; aborting section build for retry");
-          ctx->cssParser->clear();
-          file.close();
-          Storage.remove(binTmpPath().c_str());
-          if (!reusedHtml) Storage.remove(tmpHtmlPath.c_str());
-          return false;
-        }
-      }
-      // The chapter's own <style> blocks, after the book's stylesheets.
-      if (ctx->cssParser->loadStyleBlocks(ctx->parsePath)) {
-        LOG_DBG("SCT", "Chapter <style> blocks loaded (%u rules in all)",
-                static_cast<unsigned>(ctx->cssParser->ruleCount()));
-      }
-    }
+  chapter_source::Styles styles =
+      chapter_source::loadStyles(ctx->html, "SCT", *epub, spineIndex, spec, /*verticalText=*/false, renderer);
+  if (styles.result != chapter_css::Result::Loaded && styles.result != chapter_css::Result::LoadedInPart) {
+    // Saved now, the chapter would miss its styles for good. The next open tries again.
+    file.close();
+    Storage.remove(binTmpPath().c_str());
+    return false;
   }
+  ctx->cssRules = std::move(styles.rules);
+  ctx->stylesIncomplete = styles.result == chapter_css::Result::LoadedInPart;
+  if (ctx->stylesIncomplete) LOG_ERR("SCT", "Heap too tight for all CSS rules; building with some");
 
-  // Collect TOC anchors for this spine so the parser can insert page breaks at chapter boundaries
-  std::vector<std::string> tocAnchors;
-  const int startTocIndex = epub->getTocIndexForSpineIndex(spineIndex);
-  if (startTocIndex >= 0) {
-    for (int i = startTocIndex; i < epub->getTocItemsCount(); i++) {
-      auto entry = epub->getTocItem(i);
-      if (entry.spineIndex != spineIndex) break;
-      if (!entry.anchor.empty()) {
-        tocAnchors.push_back(std::move(entry.anchor));
-      }
-    }
-  }
-
-  // The parser stores the path/contentBase/imageBasePath by reference, so they must
+  // The parser stores the HTML path/contentBase/imageBasePath by reference, so they must
   // live in the BuildContext (which outlives the parser). The page-complete callback
   // captures the BuildContext pointer to append to its in-RAM LUT; build_ owns the
   // context for the parser's whole lifetime.
@@ -837,7 +626,7 @@ bool Section::startBuild(const ReaderRenderSpec& spec, const std::function<void(
   // Ruby widths and the room above ruby lines are measured at this scale (RubySize.h).
   renderer.setRubyScale(spec.rubyScale);
   ctx->parser = makeUniqueNoThrow<ChapterHtmlSlimParser>(
-      epub, ctxPtr->parsePath, renderer, spec.fontId, spec.lineCompression, spec.extraParagraphSpacing,
+      epub, ctxPtr->html.path(), renderer, spec.fontId, spec.lineCompression, spec.extraParagraphSpacing,
       spec.paragraphAlignment, spec.viewportWidth, spec.viewportHeight, spec.hyphenationEnabled,
       spec.focusReadingEnabled, spec.furiganaEnabled,
       [this, ctxPtr](std::unique_ptr<Page> page, const uint16_t paragraphIndex, const uint16_t listItemIndex,
@@ -848,14 +637,12 @@ bool Section::startBuild(const ReaderRenderSpec& spec, const std::function<void(
               {this->onPageComplete(std::move(page)), paragraphIndex, listItemIndex, visibleTextOffset});
         }
       },
-      spec.embeddedStyle, ctxPtr->contentBase, ctxPtr->imageBasePath, spec.imageRendering, std::move(tocAnchors),
-      popupFn, ctxPtr->cssParser, spec.honorBookInsets);
+      spec.embeddedStyle, ctxPtr->contentBase, ctxPtr->imageBasePath, spec.imageRendering,
+      tocAnchorsOf(*epub, spineIndex), popupFn, ctxPtr->cssRules.get(), spec.honorBookInsets);
   if (!ctx->parser) {
     LOG_ERR("SCT", "OOM: ChapterHtmlSlimParser");
-    if (ctx->cssParser) ctx->cssParser->clear();
     file.close();
     Storage.remove(binTmpPath().c_str());
-    if (!reusedHtml) Storage.remove(tmpHtmlPath.c_str());
     return false;
   }
 
@@ -867,7 +654,7 @@ bool Section::startBuild(const ReaderRenderSpec& spec, const std::function<void(
 
   if (!build_->parser->beginParse()) {
     LOG_ERR("SCT", "Failed to begin parse");
-    abandonBuild();
+    abandonBuild(/*keepPartial=*/true);
     return false;
   }
   build_->totalBytes = build_->parser->parseTotalBytes();
@@ -879,6 +666,10 @@ bool Section::buildSomeMore(const int maxPages, const uint32_t maxMillis, bool (
     LOG_ERR("SCT", "buildSomeMore with no active build");
     return false;
   }
+  if (build_->writePosLost) {
+    abandonBuild(/*keepPartial=*/true);
+    return false;
+  }
   // Pace on pages laid out by THIS build, not pageCount: during a rebuild over a partial,
   // pageCount stays pinned at the partial's watermark until the build passes it, which
   // would otherwise turn one "small" chunk into a blocking rebuild of the whole watermark.
@@ -886,19 +677,23 @@ bool Section::buildSomeMore(const int maxPages, const uint32_t maxMillis, bool (
   const uint32_t startMs = millis();
   for (;;) {
     const auto status = build_->parser->parseStep();
+    if (status == ChapterHtmlSlimParser::ParseStatus::OutOfMemory ||
+        status == ChapterHtmlSlimParser::ParseStatus::ReadError) {
+      LOG_ERR("SCT", "Incremental build stopped by low memory or a card error");
+      if (status == ChapterHtmlSlimParser::ParseStatus::ReadError) {
+        build_->html.readFailed();
+      }
+      abandonBuild(/*keepPartial=*/true);
+      return false;
+    }
     if (status == ChapterHtmlSlimParser::ParseStatus::Error) {
       LOG_ERR("SCT", "Parse error during incremental build");
       // A cached extraction that does not parse is poison, not truth: a chapter HTML write
       // cut short leaves a file that "exists" and is then reused on every open, failing at
-      // line 1 forever. Delete it so the next attempt re-extracts from the EPUB. Fresh
-      // extractions parse from tmpHtmlPath and stay abandonBuild's to clean.
-      const bool parsedCachedHtml = build_->parsePath == build_->htmlPath;
-      const std::string poisoned = build_->htmlPath;
-      abandonBuild();
-      if (parsedCachedHtml && Storage.exists(poisoned.c_str())) {
-        LOG_ERR("SCT", "Deleting unparseable cached HTML %s", poisoned.c_str());
-        Storage.remove(poisoned.c_str());
-      }
+      // line 1 forever. Delete it so the next attempt re-extracts from the EPUB.
+      LOG_ERR("SCT", "Deleting unparseable HTML %s", build_->html.path().c_str());
+      build_->html.discard();
+      abandonBuild(/*keepPartial=*/false);
       return false;
     }
     if (status == ChapterHtmlSlimParser::ParseStatus::Done) {
@@ -919,8 +714,7 @@ bool Section::buildSomeMore(const int maxPages, const uint32_t maxMillis, bool (
 }
 
 bool Section::hasHtmlCache() const {
-  const std::string htmlPath = epub->getCachePath() + "/html/" + std::to_string(spineIndex) + ".html";
-  return Storage.exists(htmlPath.c_str());
+  return Storage.exists(ChapterHtml::cachedPath(epub->getCachePath(), spineIndex).c_str());
 }
 
 std::optional<uint16_t> Section::findAnchorDuringBuild(const std::string& anchor) const {
@@ -931,12 +725,9 @@ std::optional<uint16_t> Section::findAnchorDuringBuild(const std::string& anchor
   return std::nullopt;
 }
 
-std::optional<uint16_t> Section::findAnchor(const std::string& anchor) const {
-  if (const auto page = findAnchorDuringBuild(anchor)) {
-    return page;
-  }
-  // Fall back to the on-disk anchor map: a finalized section, or a partial whose map
-  // covers everything up to its watermark (nullopt past it -- build further and retry).
+std::optional<int> Section::findAnchor(const std::string& anchor) const {
+  if (const auto page = findAnchorDuringBuild(anchor)) return page;
+  // The saved table: of the whole chapter, or of the pages that an interrupted build got to.
   return getPageForAnchor(anchor);
 }
 
@@ -944,39 +735,19 @@ void Section::findAnchorPages(const std::vector<std::string>& anchors, std::vect
   pages.assign(anchors.size(), -1);
   size_t unresolved = anchors.size();
   if (build_ && build_->parser) {
-    for (const auto& [key, page] : build_->parser->getAnchors()) {
-      for (size_t i = 0; i < anchors.size(); i++) {
-        if (pages[i] < 0 && key == anchors[i]) {
-          pages[i] = page;
-          unresolved--;
-        }
-      }
+    for (const auto& [id, page] : build_->parser->getAnchors()) {
+      if (unresolved == 0) return;
+      unresolved = anchor_table::resolve(id, page, anchors, pages, -1);
     }
   }
   if (unresolved == 0) return;
 
   HalFile f;
-  if (!openCommittedFile(f)) return;
-  const uint32_t fileSize = f.size();
-  f.seek(HEADER_SIZE - sizeof(uint32_t) * 4);
-  uint32_t anchorMapOffset;
-  serialization::readPod(f, anchorMapOffset);
-  if (anchorMapOffset == 0 || anchorMapOffset >= fileSize) return;
-  f.seek(anchorMapOffset);
-  uint16_t count;
-  serialization::readPod(f, count);
-  std::string key;
-  for (uint16_t n = 0; n < count && unresolved > 0; n++) {
-    uint16_t page;
-    serialization::readString(f, key);
-    serialization::readPod(f, page);
-    for (size_t i = 0; i < anchors.size(); i++) {
-      if (pages[i] < 0 && key == anchors[i]) {
-        pages[i] = page;
-        unresolved--;
-      }
-    }
-  }
+  uint32_t table = 0;
+  if (!openAnchorTable(f, table)) return;
+  anchor_table::forEach<uint16_t>(f, table, [&](const std::string& id, const uint16_t page) {
+    return anchor_table::resolve(id, page, anchors, pages, -1) > 0;
+  });
 }
 
 uint16_t Section::estimatedTotalPages() const {
@@ -1016,6 +787,7 @@ bool Section::commitBuildFile(const uint8_t version, const uint32_t bytesConsume
     Storage.remove(binTmpPath().c_str());
     return false;
   };
+  if (build_->writePosLost) return failCommit();
 
   const uint32_t lutOffset = file.position();
   for (const auto& entry : build_->lut) {
@@ -1029,17 +801,8 @@ bool Section::commitBuildFile(const uint8_t version, const uint32_t bytesConsume
   // Write anchor-to-page map for fragment navigation (e.g. footnote targets). For a
   // partial, skip anchors that landed on the incomplete trailing page the suspend drops.
   const uint32_t anchorMapOffset = file.position();
-  const auto& anchors = build_->parser->getAnchors();
-  uint16_t anchorCount = 0;
-  for (const auto& [anchor, page] : anchors) {
-    if (!asPartial || page < builtPageCount_) anchorCount++;
-  }
-  serialization::writePod(file, anchorCount);
-  for (const auto& [anchor, page] : anchors) {
-    if (asPartial && page >= builtPageCount_) continue;
-    serialization::writeString(file, anchor);
-    serialization::writePod(file, page);
-  }
+  anchor_table::write(file, build_->parser->getAnchors(),
+                      [&](const uint16_t page) { return !asPartial || page < builtPageCount_; });
 
   const uint32_t paragraphLutOffset = file.position();
   serialization::writePod(file, static_cast<uint16_t>(build_->lut.size()));
@@ -1094,7 +857,7 @@ bool Section::commitBuildFile(const uint8_t version, const uint32_t bytesConsume
   }
 
   // Patch header with the built page count and section offsets...
-  file.seek(HEADER_SIZE - sizeof(uint32_t) * 5 - sizeof(builtPageCount_));
+  file.seek(PAGE_COUNT_SLOT);
   serialization::writePod(file, builtPageCount_);
   serialization::writePod(file, lutOffset);
   serialization::writePod(file, anchorMapOffset);
@@ -1107,6 +870,9 @@ bool Section::commitBuildFile(const uint8_t version, const uint32_t bytesConsume
   serialization::writePod(file, version);
   // Explicit close() required: member variable persists beyond function scope
   file.close();
+
+  // Before the swap, so that a power loss cannot leave such a chapter without its mark.
+  if (build_->stylesIncomplete) best_effort_mark::write("SCT", filePath, lastLoadMaxAlloc_);
 
   // Swap into place. A crash between remove and rename loses the old file but keeps a
   // fully-committed tmp; the next build just removes it and rebuilds.
@@ -1129,6 +895,11 @@ bool Section::commitBuildFile(const uint8_t version, const uint32_t bytesConsume
     Storage.remove(binTmpPath().c_str());
     return false;
   }
+  // Pages set aside wait for the whole chapter.
+  if (asPartial && oldPages_.held()) return true;
+  // Before the mark goes: old pages that come back after a power loss still need it.
+  oldPages_.discard();
+  if (!build_->stylesIncomplete) best_effort_mark::remove(filePath);
   return true;
 }
 
@@ -1138,7 +909,7 @@ bool Section::finalizeBuild() {
   // section cache with holes in the text, so abandon the build instead.
   if (!build_->parser->finishParse()) {
     LOG_ERR("SCT", "Parse finalize failed; abandoning section build");
-    abandonBuild();
+    abandonBuild(/*keepPartial=*/true);
     return false;
   }
 
@@ -1146,25 +917,18 @@ bool Section::finalizeBuild() {
   // after the parse so the transient merge buffer doesn't compete with layout's peak memory.
   RubyGlossary::merge(epub->getCachePath(), build_->parser->rubyHarvest);
 
-  if (!build_->reusedHtml) {
-    // Parse succeeded: promote the freshly unzipped HTML to the persistent cache so future
-    // rebuilds skip zip inflation. If promotion fails, drop the temp -- the build still succeeded.
-    if (!Storage.rename(build_->tmpHtmlPath.c_str(), build_->htmlPath.c_str())) {
-      LOG_DBG("SCT", "Failed to promote HTML cache, removing temp");
-      Storage.remove(build_->tmpHtmlPath.c_str());
-    }
-  }
+  build_->html.readToEnd();
+  build_->html.promote();
 
-  // See the matching "chapter spans" line in VerticalSection: these two numbers come from
-  // independent parsers that must count visible characters identically.
+  // VerticalSection logs the same number: both layouts count the text of a chapter the same.
   if (build_ && !build_->lut.empty()) {
     LOG_DBG("SCT", "Chapter spans %u chars over %u pages", build_->lut.back().visibleTextOffset, pageCount);
   }
   const bool committed = commitBuildFile(SECTION_FILE_VERSION, 0, 0);
-  if (build_->cssParser) build_->cssParser->releasePools();
   build_.reset();
   if (!committed) {
-    // commitBuildFile removed filePath before the failed swap, so nothing valid remains.
+    // commitBuildFile removed filePath before the failed swap, so only pages set aside remain.
+    oldPages_.buildFailed();
     partial_ = false;
     partialPageCount_ = 0;
     pageCount = 0;
@@ -1210,26 +974,22 @@ bool Section::suspendBuild() {
   }
 
   if (build_->parser) build_->parser->abortParse();
-  if (build_->cssParser) build_->cssParser->releasePools();
   if (!committed && file) {
     // Explicit close() required before remove (member variable, O_RDWR handle).
     file.close();
     Storage.remove(binTmpPath().c_str());
   }
-  if (!build_->reusedHtml && Storage.exists(build_->tmpHtmlPath.c_str())) {
-    Storage.remove(build_->tmpHtmlPath.c_str());
-  }
   build_.reset();
+  if (worthKeeping && !committed) oldPages_.buildFailed();
   buildComplete_ = false;
   pageCount = partial_ ? partialPageCount_ : 0;
   builtPageCount_ = 0;
   return pageCount > 0;
 }
 
-void Section::abandonBuild() {
+void Section::abandonBuild(const bool keepPartial) {
   if (!build_) return;
   if (build_->parser) build_->parser->abortParse();
-  if (build_->cssParser) build_->cssParser->releasePools();
   if (file) {
     // Explicit close() required before remove (member variable, O_RDWR handle).
     file.close();
@@ -1237,21 +997,21 @@ void Section::abandonBuild() {
   }
   // A parse error would recur against the same HTML, so drop any partial too -- resuming
   // from it would just re-enter the failing build every open.
-  if (Storage.exists(filePath.c_str())) {
+  if (!keepPartial && Storage.exists(filePath.c_str())) {
     Storage.remove(filePath.c_str());
   }
-  if (!build_->reusedHtml && Storage.exists(build_->tmpHtmlPath.c_str())) {
-    Storage.remove(build_->tmpHtmlPath.c_str());
-  }
   build_.reset();
+  oldPages_.buildFailed();
   buildComplete_ = false;
-  partial_ = false;
-  partialPageCount_ = 0;
-  pageCount = 0;
+  if (!keepPartial) {
+    partial_ = false;
+    partialPageCount_ = 0;
+  }
+  pageCount = partial_ ? partialPageCount_ : 0;
   builtPageCount_ = 0;
 }
 
-std::unique_ptr<Page> Section::loadPageDuringBuild(const int page) {
+std::unique_ptr<Page> Section::loadPageDuringBuild(const int page, bool* const lowMemory) {
   if (!build_ || page < 0 || page >= static_cast<int>(build_->lut.size()) || !file) {
     return nullptr;
   }
@@ -1263,9 +1023,11 @@ std::unique_ptr<Page> Section::loadPageDuringBuild(const int page) {
   // the write cursor so the next onPageComplete keeps appending where it left off.
   const uint32_t writePos = file.position();
   const uint32_t fileSize = static_cast<uint32_t>(file.size());
-  file.seek(pos);
-  auto p = Page::deserialize(file);
-  file.seek(writePos);
+  auto p = file.seek(pos) ? Page::deserialize(file, lowMemory) : nullptr;
+  if (!file.seek(writePos)) {
+    LOG_ERR("SCT", "Failed to seek back to the build position after a page read");
+    build_->writePosLost = true;
+  }
   if (p) {
     p->visibleTextOffset = build_->lut[page].visibleTextOffset;
   }
@@ -1289,12 +1051,18 @@ std::unique_ptr<Page> Section::loadPageDuringBuild(const int page) {
 // openFileForRead prints unconditionally on failure (raw Serial, so it is not even filtered by
 // the log level), which turned every such probe into console noise. Check first and stay quiet,
 // exactly as loadSectionFile() already does for the same reason.
+//
+// During a build only a loaded partial has the layout being built. Any other file here is one that could not be read
+// and may be of other settings, so its page numbers mean nothing.
 bool Section::openCommittedFile(HalFile& f) const {
+  if (build_ && !partial_) return false;
   if (!Storage.exists(filePath.c_str())) return false;
   return Storage.openFileForRead("SCT", filePath, f);
 }
 
-std::unique_ptr<Page> Section::loadPageAt(const int page) const {
+std::unique_ptr<Page> Section::loadPageAt(const int page, bool* const lowMemory) const {
+  constexpr size_t FILE_HANDLE_BYTES = 128;  // opening a file allocates its handle
+  if (!pageReadFits(FILE_HANDLE_BYTES, lowMemory)) return nullptr;
   HalFile f;
   if (!openCommittedFile(f)) {
     return nullptr;
@@ -1302,10 +1070,8 @@ std::unique_ptr<Page> Section::loadPageAt(const int page) const {
 
   // Bound by the committed file's own page count, not the caller's: during a build the reader's
   // pageCount runs ahead of a partial on disk, and an index past the LUT reads a garbage position.
-  f.seek(HEADER_SIZE - sizeof(uint32_t) * 5 - sizeof(uint16_t));
   uint16_t filePageCount;
-  serialization::readPod(f, filePageCount);
-  if (page < 0 || page >= filePageCount) {
+  if (!f.seek(PAGE_COUNT_SLOT) || !serialization::readPod(f, filePageCount) || page < 0 || page >= filePageCount) {
     return nullptr;
   }
   uint32_t lutOffset;
@@ -1326,21 +1092,26 @@ std::unique_ptr<Page> Section::loadPageAt(const int page) const {
 
   // Read this page's visible-codepoint start offset from the visible-offset LUT (last header slot)
   // in the same open handle, so the reader can persist progress without reopening the section file
-  // on every page turn (see Page::visibleTextOffset). A malformed/old file leaves it at 0.
-  f.seek(HEADER_SIZE - sizeof(uint32_t));
+  // on every page turn (see Page::visibleTextOffset). A malformed/old file leaves it at 0; a failed
+  // read must not, or the book's start would be saved as the place.
   uint32_t visibleLutOffset;
-  serialization::readPod(f, visibleLutOffset);
+  if (!f.seek(VISIBLE_LUT_SLOT) || !serialization::readPod(f, visibleLutOffset)) {
+    LOG_ERR("SCT", "Page %d: failed to read the text offset table position", page);
+    return nullptr;
+  }
   uint32_t visibleTextOffset = 0;
   const uint32_t visibleEntry = visibleLutOffset + sizeof(uint32_t) * page;
   if (visibleLutOffset >= HEADER_SIZE && visibleEntry + sizeof(uint32_t) <= fileSize) {
-    f.seek(visibleEntry);
-    serialization::readPod(f, visibleTextOffset);
+    if (!f.seek(visibleEntry) || !serialization::readPod(f, visibleTextOffset)) {
+      LOG_ERR("SCT", "Page %d: failed to read the text offset", page);
+      return nullptr;
+    }
   }
 
   if (!f.seek(pagePos)) {
     return nullptr;
   }
-  auto p = Page::deserialize(f);
+  auto p = Page::deserialize(f, lowMemory);
   if (p) {
     p->visibleTextOffset = visibleTextOffset;
   }
@@ -1348,12 +1119,12 @@ std::unique_ptr<Page> Section::loadPageAt(const int page) const {
   // No f.close() needed -- DESTRUCTOR_CLOSES_FILE=1 handles it at scope exit
 }
 
-std::unique_ptr<Page> Section::loadPage(const int page) {
+std::unique_ptr<Page> Section::loadPage(const int page, bool* const lowMemory) {
   if (page < 0) {
     return nullptr;
   }
   if (build_ && page < static_cast<int>(build_->lut.size())) {
-    return loadPageDuringBuild(page);
+    return loadPageDuringBuild(page, lowMemory);
   }
   // Not (yet) in the active build: serve from the file on disk -- a finalized section,
   // or a partial from a previous session whose pages the rebuild hasn't reached again.
@@ -1361,7 +1132,7 @@ std::unique_ptr<Page> Section::loadPage(const int page) {
   if (page >= onDisk) {
     return nullptr;
   }
-  return loadPageAt(page);
+  return loadPageAt(page, lowMemory);
 }
 
 std::string Section::getTextFromSectionFile() {
@@ -1404,40 +1175,27 @@ std::optional<uint16_t> Section::getCachedPageCount() const {
     return std::nullopt;
   }
 
-  f.seek(HEADER_SIZE - sizeof(uint32_t) * 5 - sizeof(uint16_t));
+  f.seek(PAGE_COUNT_SLOT);
   uint16_t count;
   serialization::readPod(f, count);
   return count;
 }
 
-std::optional<uint16_t> Section::getPageForAnchor(const std::string& anchor) const {
+bool Section::openAnchorTable(HalFile& f, uint32_t& offset) const {
+  return openCommittedFile(f) && f.seek(ANCHOR_MAP_SLOT) && serialization::readPod(f, offset) && offset != 0 &&
+         offset < f.size();
+}
+
+std::optional<int> Section::getPageForAnchor(const std::string& anchor) const {
   HalFile f;
-  if (!openCommittedFile(f)) {
-    return std::nullopt;
-  }
-
-  const uint32_t fileSize = f.size();
-  f.seek(HEADER_SIZE - sizeof(uint32_t) * 4);
-  uint32_t anchorMapOffset;
-  serialization::readPod(f, anchorMapOffset);
-  if (anchorMapOffset == 0 || anchorMapOffset >= fileSize) {
-    return std::nullopt;
-  }
-
-  f.seek(anchorMapOffset);
-  uint16_t count;
-  serialization::readPod(f, count);
-  for (uint16_t i = 0; i < count; i++) {
-    std::string key;
-    uint16_t page;
-    serialization::readString(f, key);
-    serialization::readPod(f, page);
-    if (key == anchor) {
-      return page;
-    }
-  }
-
-  return std::nullopt;
+  uint32_t table = 0;
+  if (!openAnchorTable(f, table)) return std::nullopt;
+  std::optional<int> found;
+  anchor_table::forEach<uint16_t>(f, table, [&](const std::string& id, const uint16_t page) {
+    if (id == anchor) found = page;
+    return !found;
+  });
+  return found;
 }
 
 std::optional<uint16_t> Section::getPageForParagraphIndex(const uint16_t pIndex) const {
@@ -1447,7 +1205,7 @@ std::optional<uint16_t> Section::getPageForParagraphIndex(const uint16_t pIndex)
   }
 
   const uint32_t fileSize = f.size();
-  f.seek(HEADER_SIZE - sizeof(uint32_t) * 3);
+  f.seek(PARAGRAPH_LUT_SLOT);
   uint32_t paragraphLutOffset;
   serialization::readPod(f, paragraphLutOffset);
   if (paragraphLutOffset == 0 || paragraphLutOffset >= fileSize) {
@@ -1486,7 +1244,7 @@ std::optional<uint16_t> Section::getParagraphIndexForPage(const uint16_t page) c
   }
 
   const uint32_t fileSize = f.size();
-  f.seek(HEADER_SIZE - sizeof(uint32_t) * 3);
+  f.seek(PARAGRAPH_LUT_SLOT);
   uint32_t paragraphLutOffset;
   serialization::readPod(f, paragraphLutOffset);
   if (paragraphLutOffset == 0 || paragraphLutOffset >= fileSize) {
@@ -1518,7 +1276,7 @@ std::optional<uint16_t> Section::getPageForListItemIndex(const uint16_t liIndex)
   }
 
   const uint32_t fileSize = f.size();
-  f.seek(HEADER_SIZE - sizeof(uint32_t) * 2);
+  f.seek(LIST_ITEM_LUT_SLOT);
   uint32_t liLutOffset;
   serialization::readPod(f, liLutOffset);
   if (liLutOffset == 0 || liLutOffset >= fileSize) {
@@ -1526,7 +1284,7 @@ std::optional<uint16_t> Section::getPageForListItemIndex(const uint16_t liIndex)
   }
 
   // The li LUT shares count with the paragraph LUT; read count from paragraphLutOffset
-  f.seek(HEADER_SIZE - sizeof(uint32_t) * 3);
+  f.seek(PARAGRAPH_LUT_SLOT);
   uint32_t paragraphLutOffset;
   serialization::readPod(f, paragraphLutOffset);
   if (paragraphLutOffset == 0 || paragraphLutOffset >= fileSize) {
@@ -1559,39 +1317,15 @@ std::optional<uint16_t> Section::getPageForListItemIndex(const uint16_t liIndex)
   return resultPage;
 }
 
-bool Section::loadSectionFootnotes(std::vector<std::pair<uint16_t, FootnoteEntry>>& out) {
+bool Section::loadSectionFootnotes(std::vector<std::pair<uint16_t, FootnoteEntry>>& out) const {
   out.clear();
   HalFile f;
-  if (!openCommittedFile(f)) return false;
-  const size_t fileSize = f.size();
-  if (fileSize < sizeof(uint32_t)) return false;
-  f.seek(fileSize - sizeof(uint32_t));
-  uint32_t tableOffset = 0;
-  serialization::readPod(f, tableOffset);
-  if (tableOffset == 0 || tableOffset >= fileSize - sizeof(uint32_t)) return false;
-  f.seek(tableOffset);
-  uint16_t count = 0;
-  serialization::readPod(f, count);
-  constexpr uint16_t MAX_ENTRIES = 128;  // mirrors the parser-side cap
-  if (count > MAX_ENTRIES) return false;
-  out.reserve(count);
-  for (uint16_t i = 0; i < count; i++) {
-    uint16_t pageIdx = 0;
-    FootnoteEntry fn;
-    serialization::readPod(f, pageIdx);
-    if (f.read(reinterpret_cast<uint8_t*>(fn.number), sizeof(fn.number)) != sizeof(fn.number) ||
-        !readFootnoteHref(f, fn.href)) {
-      out.clear();
-      return false;
-    }
-    fn.number[sizeof(fn.number) - 1] = '\0';
-    out.push_back({pageIdx, std::move(fn)});
-  }
-  return true;
+  return openCommittedFile(f) && readFootnoteTable(f, out);
 }
 
-std::optional<uint32_t> Section::getVisibleTextOffsetForPage(const uint16_t page) const {
-  if (build_ && page < build_->lut.size()) {
+std::optional<uint32_t> Section::getVisibleTextOffsetForPage(const int page) const {
+  if (page < 0) return std::nullopt;
+  if (build_ && static_cast<size_t>(page) < build_->lut.size()) {
     return build_->lut[page].visibleTextOffset;
   }
 
@@ -1606,14 +1340,14 @@ std::optional<uint32_t> Section::getVisibleTextOffsetForPage(const uint16_t page
     return std::nullopt;
   }
 
-  f.seek(HEADER_SIZE - sizeof(uint32_t) * 5 - sizeof(uint16_t));
+  f.seek(PAGE_COUNT_SLOT);
   uint16_t count;
   serialization::readPod(f, count);
   if (page >= count) {
     return std::nullopt;
   }
 
-  f.seek(HEADER_SIZE - sizeof(uint32_t));
+  f.seek(VISIBLE_LUT_SLOT);
   uint32_t visibleLutOffset;
   serialization::readPod(f, visibleLutOffset);
   const uint32_t entryOffset = visibleLutOffset + static_cast<uint32_t>(page) * sizeof(uint32_t);
@@ -1627,9 +1361,8 @@ std::optional<uint32_t> Section::getVisibleTextOffsetForPage(const uint16_t page
   return result;
 }
 
-std::optional<uint16_t> Section::getPageForVisibleTextOffset(const uint32_t offset,
-                                                             const bool preferFirstAtOffset) const {
-  const auto findInEntries = [offset, preferFirstAtOffset](const auto& entries) -> std::optional<uint16_t> {
+std::optional<int> Section::getPageForVisibleTextOffset(const uint32_t offset, const bool preferFirstAtOffset) const {
+  const auto findInEntries = [offset, preferFirstAtOffset](const auto& entries) -> std::optional<int> {
     if (entries.empty()) return std::nullopt;
     uint16_t result = 0;
     for (size_t i = 0; i < entries.size(); i++) {
@@ -1663,14 +1396,14 @@ std::optional<uint16_t> Section::getPageForVisibleTextOffset(const uint32_t offs
   }
   const bool partial = version == SECTION_FILE_PARTIAL_VERSION;
 
-  f.seek(HEADER_SIZE - sizeof(uint32_t) * 5 - sizeof(uint16_t));
+  f.seek(PAGE_COUNT_SLOT);
   uint16_t count;
   serialization::readPod(f, count);
   if (count == 0) {
     return std::nullopt;
   }
 
-  f.seek(HEADER_SIZE - sizeof(uint32_t));
+  f.seek(VISIBLE_LUT_SLOT);
   uint32_t visibleLutOffset;
   serialization::readPod(f, visibleLutOffset);
   if (visibleLutOffset < HEADER_SIZE || visibleLutOffset + static_cast<uint32_t>(count) * sizeof(uint32_t) > f.size()) {

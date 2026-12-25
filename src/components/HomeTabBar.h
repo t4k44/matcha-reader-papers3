@@ -46,10 +46,6 @@ class HomeTabBar {
   // down (a folder inside Files, a shelf inside Library) it still means "up".
   static bool showsBackButton(bool atTabRoot);
 
-  // Extra height a page-size calculation must give up on top of the button hints it already
-  // reserves, so a screen that counts rows lands on the same floor as the bar it draws.
-  static int extraPageReserve();
-
   // What a tab screen must leave free at the bottom: the bar when it is drawn, otherwise the
   // button hints it replaces (already 0 on touch boards). One place, so a screen cannot reserve
   // for one and draw the other.
@@ -76,7 +72,19 @@ class HomeTabBar {
   static Input route(const MappedInputManager& input, const GfxRenderer& renderer, HomeTab current, int& focus,
                      bool allowButtons = true);
 
+  // route() for a screen one level below its tab's first screen (File Transfer's server and
+  // Calibre screens): its own tab is a destination too, leading back to that first screen.
+  // `opened` receives the tab switched to, so a Wi-Fi screen that reboots on exit can reboot into it.
+  static Input routeBelowRoot(const MappedInputManager& input, const GfxRenderer& renderer, HomeTab own, int& focus,
+                              HomeTab& opened);
+
   // Replace the current activity with the tab's screen. Re-entering the tab you are already in
   // is a no-op, so tapping it does not tear down and rebuild the screen under your finger.
   static void activate(HomeTab tab, HomeTab current);
+
+ private:
+  // `current` places the button cursor's first stop; `activeAs` is the tab activate() treats as
+  // already open (HomeTab::Count makes every tab a destination).
+  static Input routeAs(const MappedInputManager& input, const GfxRenderer& renderer, HomeTab current, HomeTab activeAs,
+                       int& focus, bool allowButtons, HomeTab* opened);
 };

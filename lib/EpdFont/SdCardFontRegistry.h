@@ -78,6 +78,23 @@ class SdCardFontRegistry {
   // the two roots exists, otherwise the hidden root.
   static const char* defaultWriteRoot();
 
+  // True for a file the font scan reads: directly in /fonts or /.fonts, or in a folder there.
+  static bool isInFontRoot(const char* path);
+  // True for isInFontRoot() and for the folders /fonts and /.fonts.
+  static bool touchesFonts(const char* path);
+
+  // True if power was lost while Storage.replaceFile() moved "<font>.part" over an installed font:
+  // the old font is only left as "<font>.bak". Storage.recoverWrittenFile() puts it back.
+  static bool isReplaceInterrupted(const std::string& fontPath);
+
+  // Call before writing "<font>.part": puts back a font that an interrupted replace left as .bak.
+  // False if it could not.
+  static bool prepareReplace(const std::string& fontPath);
+
+  // Moves the finished "<font>.part" over the font. On failure the old font stays, or the next font
+  // scan restores it.
+  static bool replaceFont(const std::string& fontPath);
+
   // Scan SD card, populate families_. Invalidates pointers and references
   // obtained from getFamilies()/findFamily(). Returns true if any families found.
 #if CROSSPOINT_VECTOR_FONTS
@@ -88,6 +105,9 @@ class SdCardFontRegistry {
 #endif
 
   const std::vector<SdCardFontFamilyInfo>& getFamilies() const { return families_; }
+  // True when a folder listing in the last scan ended early (low heap): a family missing from it may still
+  // be on the card, so a saved choice must not be cleared or changed because of it.
+  bool scanCutShort() const { return scanCutShort_; }
   const SdCardFontFamilyInfo* findFamily(std::string_view name) const;
   int getFamilyCount() const { return static_cast<int>(families_.size()); }
 
@@ -103,6 +123,7 @@ class SdCardFontRegistry {
 
  private:
   std::vector<SdCardFontFamilyInfo> families_;  // sorted alphabetically
+  bool scanCutShort_ = false;
 
   static bool parseFilename(const char* filename, uint8_t& size, uint8_t& style);
   // True when `filename` is exactly "<family>_<size>.cpfont", the name
@@ -119,10 +140,10 @@ class SdCardFontRegistry {
   // Rank nearest 400 (unsuffixed italic: regular weight) or regular weight + 300 for bold.
   // Ties prefer heavier, then lexical. No file reuse.
   static bool refineVectorStyles(const char* dirPath, std::vector<SdCardFontFileInfo>& files);
-  static bool scanDirectory(const char* dirPath, SdCardFontFamilyInfo& family);
+  bool scanDirectory(const char* dirPath, SdCardFontFamilyInfo& family);
   void scanRoot(const char* rootPath, SavedFamilies* saved);
 #else
-  static void scanDirectory(const char* dirPath, SdCardFontFamilyInfo& family);
+  void scanDirectory(const char* dirPath, SdCardFontFamilyInfo& family);
   void scanRoot(const char* rootPath);
 #endif
 };

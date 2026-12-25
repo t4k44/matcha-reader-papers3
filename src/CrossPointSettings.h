@@ -14,6 +14,7 @@
 #include "util/HomeButtonInput.h"
 #include "util/PowerButtonInput.h"
 #include "util/SideButtonActions.h"
+#include "util/TapZones.h"
 
 class CrossPointSettings : public PersistableStore<CrossPointSettings> {
  private:
@@ -88,17 +89,6 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     ORIENTATION_COUNT
   };
 
-  // Front button layout options (legacy)
-  // Default: Back, Confirm, Left, Right
-  // Swapped: Left, Right, Back, Confirm
-  enum FRONT_BUTTON_LAYOUT {
-    BACK_CONFIRM_LEFT_RIGHT = 0,
-    LEFT_RIGHT_BACK_CONFIRM = 1,
-    LEFT_BACK_CONFIRM_RIGHT = 2,
-    BACK_CONFIRM_RIGHT_LEFT = 3,
-    FRONT_BUTTON_LAYOUT_COUNT
-  };
-
   // Front button hardware identifiers (for remapping)
   enum FRONT_BUTTON_HARDWARE {
     FRONT_HW_BACK = 0,
@@ -123,6 +113,9 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     SIDE_BTN_CREATE_CLIPPING = 8,
     SIDE_BTN_SYNC_STATS_CLOCK = 9,
     SIDE_BTN_SYNC_CLOCK = 10,
+    SIDE_BTN_HOME = 11,
+    SIDE_BTN_CONFIRM = 12,
+    SIDE_BTN_SCREENSHOT = 13,
     SIDE_BUTTON_ACTION_COUNT
   };
   static_assert(static_cast<uint8_t>(SideButtonAction::Default) == SIDE_BTN_DEFAULT);
@@ -136,6 +129,9 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   static_assert(static_cast<uint8_t>(SideButtonAction::CreateClipping) == SIDE_BTN_CREATE_CLIPPING);
   static_assert(static_cast<uint8_t>(SideButtonAction::SyncStatsClock) == SIDE_BTN_SYNC_STATS_CLOCK);
   static_assert(static_cast<uint8_t>(SideButtonAction::SyncClock) == SIDE_BTN_SYNC_CLOCK);
+  static_assert(static_cast<uint8_t>(SideButtonAction::Home) == SIDE_BTN_HOME);
+  static_assert(static_cast<uint8_t>(SideButtonAction::Confirm) == SIDE_BTN_CONFIRM);
+  static_assert(static_cast<uint8_t>(SideButtonAction::Screenshot) == SIDE_BTN_SCREENSHOT);
   static_assert(static_cast<uint8_t>(SideButtonAction::Count) == SIDE_BUTTON_ACTION_COUNT);
 
   // Pre-1.5 single "Side Button Layout" setting, kept only so fromJson() can migrate a stored
@@ -222,6 +218,7 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     PWR_SYNC_CLOCK = 13,
     // Upstream's 10: the X4 Pro double-click default, appended like the entries above.
     PWR_FRONTLIGHT = 14,
+    PWR_HOME = 15,
     SHORT_PWRBTN_COUNT
   };
 
@@ -276,37 +273,12 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
 
   enum TOUCH_READER_CONTROLS { TOUCH_READER_OFF = 0, TOUCH_READER_ON = 1, TOUCH_READER_CONTROLS_COUNT };
 
-  // Pre-merge values of the single Matcha touch-controls enum, kept only so fromJson() can
-  // migrate a stored value into touchReaderControls plus the per-direction gestures below.
-  // Not offered anywhere in the UI.
-  enum LEGACY_TOUCH_READER_CONTROLS {
-    LEGACY_TOUCH_OFF = 0,
-    LEGACY_TOUCH_TAP = 1,
-    LEGACY_TOUCH_SWIPE = 2,
-    LEGACY_TOUCH_INVERTED_TAP = 3,
-    LEGACY_TOUCH_INVERTED_SWIPE = 4,
-    LEGACY_TOUCH_READER_CONTROLS_COUNT
-  };
+  // A horizontal swipe that turns the page. Inverted runs the other way, for right-to-left vertical text.
+  enum PAGE_SWIPE { PAGE_SWIPE_OFF = 0, PAGE_SWIPE_ON = 1, PAGE_SWIPE_INVERTED = 2, PAGE_SWIPE_COUNT };
 
-  // Per-direction reader page-turn gestures. INVERTED_TAP is tap-only; either direction set to
-  // it swaps both directions' shared tap zones (see ReaderUtils::detectTouchPageTurn).
-  // INVERTED_SWIPE is the swipe equivalent: vertical Japanese text reads right-to-left, so the
-  // gesture that advances a page runs the other way. Persisted by index: append only, which is
-  // why INVERTED_SWIPE sits after DISABLED rather than beside INVERTED_TAP. SettingsList
-  // presents them in reading order via withEnumOrder().
-  enum PAGE_TURN_GESTURE {
-    TAP_AND_SWIPE = 0,
-    TAP_ONLY = 1,
-    SWIPE_ONLY = 2,
-    INVERTED_TAP = 3,
-    PAGE_TURN_GESTURE_DISABLED = 4,
-    INVERTED_SWIPE = 5,
-    PAGE_TURN_GESTURE_COUNT
-  };
-
-  // How the reader menu opens on touch boards. Persisted under the legacy
-  // "tapForReaderMenu" key: 0/1 keep their old Off/Tap meaning.
-  enum SHOW_READER_MENU { READER_MENU_OFF = 0, READER_MENU_TAP = 1, READER_MENU_SWIPE_UP = 2, SHOW_READER_MENU_COUNT };
+  // Reader taps live in the tap-zone grid (tapZones). Saves before it kept page
+  // turns in "pageTurnGesture" / "previousPageGesture" (tap, swipe, inverted tap or swipe)
+  // and the menu in "tapForReaderMenu"; fromJson migrates them.
 
   enum QUICK_RESUME_SLEEP_SCREEN {
     QUICK_RESUME_NEVER = 0,
@@ -392,6 +364,8 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // Power + Side Up, a SIDE_BUTTON_ACTION. Sleep, Refresh and the syncs work on any screen; the
   // rest only in a book. Default is never offered: the combination has no built-in role.
   uint8_t powerUpAction = SIDE_BTN_NONE;
+  // Power + Side Down. Defaults to screenshot to preserve existing behavior.
+  uint8_t powerDownAction = SIDE_BTN_SCREENSHOT;
   uint8_t homeButtonTapAction = static_cast<uint8_t>(HomeButtonAction::Home);
   uint8_t homeButtonDoubleTapAction = static_cast<uint8_t>(HomeButtonAction::ToggleFrontlight);
   uint8_t homeButtonLongPressAction = static_cast<uint8_t>(HomeButtonAction::ReaderMenu);
@@ -400,21 +374,18 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t orientation = PORTRAIT;
   // Automatically rotate manga panels whose aspect ratio does not match the screen.
   uint8_t rotateMangaPanels = 1;
-  // Button layouts (front layout retained for migration only)
-  uint8_t frontButtonLayout = BACK_CONFIRM_LEFT_RIGHT;
   // X3/X4 only (see SettingsList): Upper = BTN_UP, Lower = BTN_DOWN.
   uint8_t upperSideButtonAction = SIDE_BTN_DEFAULT;
   uint8_t lowerSideButtonAction = SIDE_BTN_DEFAULT;
 
   // Thin wrappers over util/SideButtonActions.h -- that header holds the only copy of the logic
   // (and is what the unit tests exercise); duplicating it here once let the two drift.
-  bool sideButtonsCustomized() const { return side_button::customized(upperSideButtonAction, lowerSideButtonAction); }
   uint8_t sideButtonActionForUp() const { return side_button::clampAction(upperSideButtonAction); }
   uint8_t sideButtonActionForDown() const { return side_button::clampAction(lowerSideButtonAction); }
 
-  // Right-to-left page turning for vertical (tategaki) EPUBs and manga. Global rather than a
-  // ReaderPrefs entry: it lives in the Controls screen, which a book cannot reach, so a per-book
-  // copy could never be changed once that book had prefs saved.
+  // Right-to-left page turning for vertical (tategaki) EPUBs and manga. Global, not one of the
+  // settings ReaderBookSettings pins to a book: it lives in the Controls screen, which a book cannot
+  // reach, so a per-book copy could never be changed once that book had prefs saved.
   uint8_t reversePageTurn = 0;
   // Whether Japanese (tategaki), Traditional Chinese (zhipai) and Simplified Chinese (zhipaiSimplified)
   // books open in vertical columns. A book's own choice overrides them. AUTOMATIC follows the book's declared page
@@ -455,9 +426,12 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // available size (and persists the snap) whenever the family changes.
   uint8_t fontPointSize = DEFAULT_FONT_POINT_SIZE;
   uint8_t lineSpacing = LINE_SPACING_120;
-  // Draw a book in its own embedded fonts (@font-face) where it ships them; vector-font boards
-  // only. Per text profile like the font itself.
-  uint8_t publisherFonts = 0;
+  // "Book Font" in the font pickers: draw a book in its own embedded fonts (@font-face), with
+  // fontFamily/sdFontFamilyName where it has none. Per text profile, and per book like the font.
+  uint8_t publisherFonts = 1;
+  // Only boards with vector fonts can draw a book's own fonts; the others never offer the row.
+  static constexpr bool bookFontAvailable() { return CROSSPOINT_VECTOR_FONTS != 0; }
+  bool bookFontSelected() const { return bookFontAvailable() && publisherFonts != 0; }
   // Japanese/Chinese word lookup: a line under (horizontal) or beside (vertical) every word the
   // dictionary knows, while picking a word. Per text profile; the Latin value is never used.
   uint8_t lookupWordMarks = 0;
@@ -471,7 +445,7 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // Text profiles: books in each script keep their own font, size and spacing. The live fields
   // (fontFamily, sdFontFamilyName, fontPointSize, lineSpacing, characterSpacing, wordSpacing) hold
   // the Latin profile; a book in another script swaps its profile in while it is open
-  // (EpubReaderActivity), and Text Settings does the same while editing one from Settings.
+  // (ReaderBookSettings), and Text Settings does the same while editing one from Settings.
   enum class TextProfileId : uint8_t { Latin, Japanese, TraditionalChinese, SimplifiedChinese, Korean, Count };
   // Defaults match the live fields', so a settings file that never loads leaves usable profiles.
   struct TextProfile {
@@ -481,7 +455,7 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     uint8_t wordSpacing = 100;
     uint8_t fontFamily = NOTOSERIF;
     char sdFontFamilyName[32] = "";
-    uint8_t publisherFonts = 0;   // see CrossPointSettings::publisherFonts
+    uint8_t publisherFonts = 1;   // see CrossPointSettings::publisherFonts
     uint8_t lookupWordMarks = 0;  // see CrossPointSettings::lookupWordMarks
     uint8_t furigana = 1;         // see CrossPointSettings::furigana
     uint8_t furiganaSize = 1;     // see CrossPointSettings::furiganaSize
@@ -555,6 +529,8 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t embeddedStyle = 1;
   // Focus Reading - emphasizes the first part of words with bold
   uint8_t focusReadingEnabled = 0;
+  // Reading Guidelines - draws a thin line under each line of body text, or beside each column
+  uint8_t readingGuidelinesEnabled = 0;
   uint8_t readerMenuStyle = READER_MENU_LIST;
   // SD card font family name (empty = use built-in fontFamily)
   char sdFontFamilyName[32] = "";
@@ -595,10 +571,13 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t tiltPageTurn = TILT_OFF;
   // Master reader-touch toggle on boards with a touch controller.
   uint8_t touchReaderControls = TOUCH_READER_ON;
-  // Which gestures turn the page in each direction (PAGE_TURN_GESTURE). Matcha's pre-merge
-  // default was swipe, so both keep SWIPE_ONLY rather than upstream's tap-and-swipe.
-  uint8_t pageTurnGesture = SWIPE_ONLY;
-  uint8_t previousPageGesture = SWIPE_ONLY;
+  // Horizontal swipes that turn the page in each direction (PAGE_SWIPE).
+  uint8_t nextPageSwipe = PAGE_SWIPE_ON;
+  uint8_t prevPageSwipe = PAGE_SWIPE_ON;
+#if FREEINK_CAP_TOUCH
+  // Reader tap-zone grid (tap_zones::Action per cell, row-major).
+  tap_zones::Grid tapZones = tap_zones::DEFAULTS;
+#endif
   // Word Lookup definition font: 8/12/14/16pt (Tiny/Small/Medium/Large; Small is the default).
   enum WORD_LOOKUP_FONT_SIZE {
     WORD_LOOKUP_FONT_TINY = 0,
@@ -614,10 +593,10 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t miningCards = MINING_SENTENCE_CARDS;
   // Append every successful dictionary lookup to /vocabulary.jsonl (default off).
   uint8_t vocabularyHistoryEnabled = 0;
-  // Reader menu open gesture (SHOW_READER_MENU: off / center tap / bottom-edge
-  // up-swipe). Only surfaced on home-key boards, where Home is the capacitive
-  // key and the bottom edge is free; elsewhere it stays at the Tap default.
-  uint8_t showReaderMenu = READER_MENU_TAP;
+  // Bottom-edge up-swipe opens the reader menu. Only surfaced on home-key
+  // boards, where Home is the capacitive key and the bottom edge is free;
+  // elsewhere it stays off.
+  uint8_t menuSwipeUp = 0;
   // Frontlight quick-panel state. Category-less SettingsList entries persist
   // these without adding them to the regular Settings screen.
   uint8_t frontlightBrightness = 60;
@@ -639,6 +618,8 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t nightLightBrightness = 30;
   uint8_t nightLightWarmth = 100;
   uint8_t nightLightSwitch = 0;  // also turn the light on at night start and off at its end
+  // Slide along the left/right screen edge to set frontlight brightness/warmth.
+  uint8_t edgeLightSwipes = 0;
   // What the slide switch controls (boards with one): frontlight on/off or
   // night mode. The switch's position is applied at boot and on each change.
   enum SLIDE_SWITCH_ACTION : uint8_t {

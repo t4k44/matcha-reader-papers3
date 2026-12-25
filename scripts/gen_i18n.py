@@ -433,20 +433,6 @@ def format_cpp_string_literal(segments: List[str], indent: str = "    ") -> List
 
 
 # ---------------------------------------------------------------------------
-# Character-set computation
-# ---------------------------------------------------------------------------
-
-
-def compute_character_set(translations: Dict[str, List[str]], lang_index: int) -> str:
-    """Return a sorted string of every unique character used in a language."""
-    chars = set()
-    for values in translations.values():
-        for ch in values[lang_index]:
-            chars.add(ord(ch))
-    return "".join(chr(cp) for cp in sorted(chars))
-
-
-# ---------------------------------------------------------------------------
 # Code generators
 # ---------------------------------------------------------------------------
 
@@ -504,9 +490,6 @@ def generate_keys_header(
 
     lines.append("// Language display names (defined in I18nStrings.cpp)")
     lines.append("extern const char* const LANGUAGE_NAMES[];")
-    lines.append("")
-    lines.append("// Character sets for each language (defined in I18nStrings.cpp)")
-    lines.append("extern const char* const CHARACTER_SETS[];")
     lines.append("")
 
     # StrId enum
@@ -685,15 +668,6 @@ def generate_strings_cpp(
     lines.append("const char* const LANGUAGE_NAMES[] = {")
     for name in language_names:
         _append_string_entry(lines, name)
-    lines.append("};")
-    lines.append("")
-
-    # CHARACTER_SETS array
-    lines.append("// Character sets for each language")
-    lines.append("const char* const CHARACTER_SETS[] = {")
-    for lang_idx, name in enumerate(language_names):
-        charset = compute_character_set(translations, lang_idx)
-        _append_string_entry(lines, charset, comment=name)
     lines.append("};")
     lines.append("")
 
@@ -999,7 +973,6 @@ def main(
     verbose: bool = False,
     builtin_langs: Optional[str] = None,
     pack_dir: Optional[str] = None,
-    include_eego_a4: bool = True,
 ) -> None:
     # Default paths (relative to project root)
     default_translations_dir = "lib/I18n/translations"
@@ -1090,9 +1063,8 @@ def main(
                 print(f"    - {key}")
             print()
 
-        # Source scanning sees keys inside device guards even on other boards.
-        if not include_eego_a4:
-            unused_set.update(k for k in string_keys if k.startswith("STR_EEGO_A4_"))
+        # Keep the key set the same for every board: all devices share one set of language packs, and
+        # a pack only loads when its key count matches the firmware.
         if unused_set and strip_unused:
             string_keys = [k for k in string_keys if k not in unused_set]
             translations = {
@@ -1221,7 +1193,6 @@ else:
             _builtin = None
         main(
             strip_unused=True,
-            include_eego_a4="-DFREEINK_DEVICE_EEGO_A4=1" in env.GetProjectOption("build_flags"),
             builtin_langs=_builtin,
         )
     except NameError:

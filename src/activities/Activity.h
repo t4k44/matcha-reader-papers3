@@ -2,6 +2,7 @@
 #include <Logging.h>
 
 #include <cassert>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
@@ -14,6 +15,21 @@ class ReaderActivity;
 #include "MappedInputManager.h"
 #include "RenderLock.h"
 #include "util/ScreenshotInfo.h"
+
+// The screens ActivityManager treats in a special way.
+enum class ScreenKind : uint8_t {
+  Other,
+  Home,
+  FileBrowser,
+  Library,
+  Plugins,
+  OpdsBrowser,
+  FileTransfer,
+  Settings,
+  NetworkModeSelection,
+  LightPanel,
+  Sleep
+};
 
 class Activity {
   friend class ActivityManager;
@@ -48,7 +64,7 @@ class Activity {
   // Request an immediate render and block until it completes.
   virtual void requestUpdateAndWait();
 
-  virtual bool skipLoopDelay() { return false; }
+  virtual bool skipLoopDelay() { return false; }  // called with the render lock held
   virtual bool preventAutoSleep() { return false; }
   // Exclusive storage activities suspend global controls and normal activity
   // transitions so no filesystem code races a raw SD-card owner.
@@ -71,13 +87,17 @@ class Activity {
   // slab speeds up redraws of small screens; a screen that needs contiguous heap more (a book page,
   // Word Lookup) answers false. Applied by the render task before each render.
   virtual bool wantsGlyphSlab() const { return true; }
-  virtual bool isHomeActivity() const { return false; }
+  virtual ScreenKind kind() const { return ScreenKind::Other; }
   virtual bool handleHomeGesture() { return false; }
   virtual ScreenshotInfo getScreenshotInfo() const { return {}; }
 
   // Start a new activity without destroying the current one
   // Note: requestUpdate() will be invoked automatically once resultHandler finishes
+  // Without an activity (it did not fit in memory) showLowMemory() runs instead, and resultHandler never does.
   void startActivityForResult(std::unique_ptr<Activity>&& activity, ActivityResultHandler resultHandler);
+
+  // Says that there is not enough memory for the next screen, then draws this one again.
+  void showLowMemory();
 
   // Set the result to be passed back to the previous activity when this activity finishes
   void setResult(ActivityResult&& result);

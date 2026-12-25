@@ -9,6 +9,8 @@
 #include <vector>
 
 #include "BookFontMap.h"
+#include "FootnoteEntry.h"
+#include "ListMarkers.h"
 
 class GfxRenderer;
 
@@ -37,6 +39,12 @@ bool measureGlyphInk(const GfxRenderer& renderer, int fontId, uint32_t cp, uint8
 // `measured` (optional) reports whether the font answered: a caller that caches the result must
 // only cache a measured one, or a probe against a not-yet-resident SD font freezes its fallback in.
 int verticalCellPx(const GfxRenderer& renderer, int fontId, bool* measured = nullptr);
+
+// The step from one row to the next: the cell and the character-spacing setting, never below half an em.
+constexpr int verticalRowPitchPx(const int cellPx, const int characterSpacingPx) {
+  const int half = (cellPx + 1) / 2;
+  return cellPx + characterSpacingPx > half ? cellPx + characterSpacingPx : half;
+}
 
 // The gap a grid-adjacent pair of full-width characters leaves between their ink boxes, measured
 // as the reference glyph's unused cell height. Used wherever something off-grid (a rotated Latin
@@ -70,10 +78,18 @@ struct VerticalGlyph {
   //   RotatedPunct     - a single bracket/dash rotated 90° CCW and aligned in
   //                      its cell using glyph metrics; x,y is the cell top-left
   //                      and codepoint holds the character.
-  //   SmallKanaCorner  - small (yoon/sokuon) kana placed toward the cell's
-  //                      top-right corner; x,y is the cell's top-left and
-  //                      codepoint holds the character.
-  enum RenderKind : uint8_t { Upright = 0, RotatedRun = 1, RotatedPunct = 2, SmallKanaCorner = 3, UprightRun = 4 };
+  //   ListMarker       - the number or bullet of a list item, upright and centred
+  //                      in one cell; x,y is the cell top-left, the text pool
+  //                      holds it and codepoint is 0. Not part of the book's
+  //                      text: whatever reads or counts text leaves it out.
+  enum RenderKind : uint8_t {
+    Upright = 0,
+    RotatedRun = 1,
+    RotatedPunct = 2,
+    // 3 is unused; the values are saved in the page records.
+    UprightRun = 4,
+    ListMarker = 5
+  };
 
   // Packed to 20 bytes: every page buffer, page read and lookup copy holds hundreds of
   // these. The on-disk record is unchanged; visitGlyphFields() in VerticalSection.cpp widens the
@@ -81,8 +97,9 @@ struct VerticalGlyph {
   uint32_t codepoint : 21 = 0;  // up to U+10FFFF
   uint32_t style : 7 = 0;       // EpdFontFamily::Style flags (BOLD, ITALIC, etc.)
   uint32_t renderKind : 3 = Upright;
-  uint32_t emphasis : 1 = 0;  // text-emphasis (sesame dots beside character)
-  uint32_t paragraphIndex : 20 = 0;
+  uint32_t emphasis : 1 = 0;         // text-emphasis (sesame dots beside character)
+  uint32_t paragraphIndex : 12 = 0;  // counted within one streamed batch, a few hundred characters
+  uint32_t linkId : 8 = 0;           // the VerticalPageLink of the owning page this belongs to; 0 = none
   // CSS font-family as a bookfonts slot: 0 = the layout's font, else a publisher family.
   uint32_t fontSlot : 5 = 0;
   // CSS font-size in eighths of the body size (8 = as is), snapped as horizontal text snaps it
@@ -91,9 +108,13 @@ struct VerticalGlyph {
   // Opening bracket starting its column: set flush to the line head (tentsuki), the half em
   // before it deleted. Decided in layout, which knows where columns start (indents included).
   uint32_t lineHeadFlush : 1 = 0;
-  uint32_t byteOffset = 0;  // UTF-8 byte offset into that paragraph's text
-  uint16_t x = 0;           // logical screen-space draw position
-  uint16_t y = 0;           // logical screen-space draw position
+  uint32_t byteOffset : 16 = 0;  // UTF-8 byte offset into that paragraph's text
+  // The low bits of the glyph's text offset (its first character's place in the chapter, see
+  // ChapterHtmlReader::textOffset()). textOffsetNear() gives the whole offset back.
+  static constexpr int TEXT_OFFSET_BITS = 16;
+  uint32_t textOffsetLow : TEXT_OFFSET_BITS = 0;
+  uint16_t x = 0;  // logical screen-space draw position
+  uint16_t y = 0;  // logical screen-space draw position
   // Index into the owning VerticalPage's texts pool: the run string for
   // RotatedRun/UprightRun glyphs, the furigana/ruby annotation (UTF-8) for
   // every other kind. NO_TEXT = none. An id instead of inline std::strings
@@ -109,8 +130,19 @@ struct VerticalGlyph {
   static constexpr uint16_t MAX_GRID_CELLS = std::numeric_limits<uint8_t>::max();
 };
 static_assert(sizeof(VerticalGlyph) == 20, "VerticalGlyph packing");
-static_assert(VerticalGlyph::UprightRun < (1u << 3), "renderKind bit-field too narrow");
+static_assert(VerticalGlyph::ListMarker < (1u << 3), "renderKind bit-field too narrow");
 static_assert((EpdFontFamily::RUBY_CONTINUE << 1) - 1 < (1u << 7), "style bit-field too narrow");
+// The offset with these low bits that is at most TEXT_OFFSET_BACK below `near`, where the glyph before ends.
+// A glyph starts there or later, and less than 65536 - TEXT_OFFSET_BACK codepoints after it: what lies between
+// two glyphs (spaces, ruby text, text that the book's CSS hides) is shorter.
+inline constexpr uint32_t TEXT_OFFSET_BACK = 256;
+inline uint32_t textOffsetNear(const uint32_t low, const uint32_t near) {
+  constexpr uint32_t RANGE = 1u << VerticalGlyph::TEXT_OFFSET_BITS;
+  const uint32_t from = near > TEXT_OFFSET_BACK ? near - TEXT_OFFSET_BACK : 0;
+  uint32_t offset = (from & ~(RANGE - 1)) | low;
+  if (offset < from) offset += RANGE;
+  return offset;
+}
 
 // One screen's worth of vertically laid out text, ready to hand to
 // VerticalTextBlock::render(). Glyph records are fixed-size; the variable-length
@@ -138,7 +170,7 @@ struct VerticalBoxRect {
 };
 
 // Distilled block-level layout parameters for the vertical engine (from CSS via
-// CssParser::collectVerticalStyles; plain floats here to avoid a CssParser include).
+// VerticalBlockStyle; plain floats here to avoid a CssParser include).
 struct VerticalBlockParams {
   float startEm = 0;         // every column of the block starts this many cells down
   float beforeEm = 0;        // extra gap before the block's first column
@@ -170,14 +202,24 @@ inline void mergeBlockParams(VerticalBlockParams& into, const VerticalBlockParam
   into.borderEdges = static_cast<uint8_t>(into.borderEdges | nested.borderEdges);
 }
 
+// A link inside the book with text on this page.
+struct VerticalPageLink {
+  uint8_t id = 0;          // VerticalGlyph::linkId of its characters
+  bool continued = false;  // it started on an earlier page, whose record lists it
+  FootnoteEntry entry;
+};
+
 struct VerticalPage {
   // Codepoint index, within the chapter's visible character data, of this page's first
   // character -- the vertical counterpart of Page::visibleTextOffset, counted by the same rule
   // so the two are directly comparable. This is what makes a vertical/horizontal switch land on
   // the page holding the same sentence rather than on a proportional guess.
   uint32_t visibleTextOffset = 0;
+  // Where the next page's text starts, read with the page and not saved in it. UINT32_MAX when not known.
+  uint32_t nextPageTextOffset = UINT32_MAX;
   std::vector<VerticalGlyph> glyphs;
   std::vector<VerticalBoxRect> boxes;
+  std::vector<VerticalPageLink> links;
   // Variable-length glyph texts (ruby annotations, rotated/upright run strings), referenced
   // by VerticalGlyph::textId. Pooled per page so the glyph array stays fixed-size POD.
   std::vector<std::string> texts;
@@ -260,8 +302,7 @@ class VerticalParsedText {
     uint8_t style = 0;
     bool emphasis = false;
     // Codepoint index, within the chapter's visible character data, of this run's FIRST base
-    // character. Counted by the extractor over the same rule the horizontal parser uses
-    // (VisibleTextUtils::isNonVisibleElement), so the number means the same thing in both
+    // character. Counted by ChapterHtmlReader for both layouts, so the number means the same thing in both
     // layouts -- that shared meaning is the whole point: it is what lets a reading position
     // survive a vertical/horizontal switch. See VerticalPage::visibleTextOffset.
     uint32_t visibleTextOffset = 0;
@@ -270,7 +311,23 @@ class VerticalParsedText {
     // CSS font-size in eighths of the body size; see VerticalGlyph::scale8.
     uint8_t scale8 = 8;
     uint8_t fontSlot = 0;  // see VerticalGlyph::fontSlot
+    uint8_t linkId = 0;    // see VerticalGlyph::linkId
+    uint8_t listRows = 0;  // cells the columns of a list item or a table row start further down
+    // A list item's marker, a run of its own before the item's text: without text, and at the offset of
+    // the text after it. Its text starts listRows down, the marker listMarkerRows() above that.
+    ListMarker marker{};
+    // False for a gaiji's replacement, which is not the book's text: its characters all take the offset of
+    // the text after it.
+    bool textCounted = true;
   };
+  // Cells a marker takes along the column: a number or letter keeps an empty one after it, or it would read
+  // as one with a letter or digit that starts the text.
+  // A CJK marker has a cell for each character and the empty one after them.
+  static uint8_t listMarkerRows(const ListMarker& marker) {
+    if (!marker.visible()) return 0;
+    if (marker.isCjk()) return static_cast<uint8_t>(marker.characterCount() + 1);
+    return marker.isLetterOrNumber() ? 2 : 1;
+  }
 
   // continuesPreviousParagraph: pass true when this call carries the NEXT CHUNK of a paragraph
   // whose earlier chunks were already added (VerticalSection chunks large paragraphs to bound
@@ -285,8 +342,8 @@ class VerticalParsedText {
   // Called for a page as soon as it's confirmed safe to write -- i.e. one page has already been
   // completed after it, so the "oikomi" pull-back check (which only ever looks at the single most
   // recently completed page) can no longer touch it. ctx is caller-supplied context.
-  // Read only: the layout reuses the page's buffers once the callback returns.
-  using PageReadyCallback = void (*)(void* ctx, const VerticalPage& page);
+  // The callback may complete the page's links; the layout reuses its buffers once it returns.
+  using PageReadyCallback = void (*)(void* ctx, VerticalPage& page);
 
   // Runs the column-fill layout algorithm over everything added since the last layoutPages() call
   // (i.e. since construction, or since the most recent call) and returns one VerticalPage per
@@ -384,6 +441,7 @@ class VerticalParsedText {
     if (!blockOpen_ || blockParamsQueue_.empty()) return;
     blockParamsQueue_.back() = params;
   }
+  bool blockOpen() const { return blockOpen_; }
   void markBlockEnd() {
     // A block that holds no text (a figure with only a page image) ends where it starts. The
     // layout loop reads ends before starts at one index, so it would open the block and never
@@ -428,6 +486,38 @@ class VerticalParsedText {
   static constexpr uint32_t IMAGE_MARKER_BASE = 0xF0000;
   static bool isImageMarker(uint32_t cp) { return cp >= IMAGE_MARKER_BASE && cp < IMAGE_MARKER_BASE + 0x10000; }
   void addInlineImage(std::string info, uint16_t columns, int widthPx);
+
+  // List markers: stream entries past the last Unicode codepoint, so no text rule applies to them. The
+  // CssListStyleType is in bits 16 and up, the number below them.
+  static constexpr uint32_t LIST_MARKER_BASE = 0x110000;
+  // Control characters that XML does not allow in a book, so the extractor can put them in a run's
+  // text. None of them counts in text offsets: horizontal books do not count a <br> either.
+  static constexpr char LINE_BREAK = '\v';   // <br>
+  static constexpr char BLANK_LINE = '\f';   // keeps the current column blank, except at the top of a page
+  static constexpr char ROW_START = '\x0e';  // the first column of a table row starts above the others
+  static constexpr char CELL_GAP = '\x0f';   // the space between two cells of a table row
+  static constexpr char NO_LINE = '\x10';    // a <br> that ends no line: laid out like a tab
+  static constexpr int CELL_GAP_ROWS = 2;
+  static bool isLayoutMark(const uint32_t cp) {
+    return cp == BLANK_LINE || cp == ROW_START || cp == CELL_GAP || cp == NO_LINE;
+  }
+  static bool isCountedCodepoint(const uint32_t cp) {
+    return cp != static_cast<uint8_t>(LINE_BREAK) && !isLayoutMark(cp);
+  }
+  static bool isCounted(const char c) {
+    return (static_cast<uint8_t>(c) & 0xC0) != 0x80 && isCountedCodepoint(static_cast<uint8_t>(c));
+  }
+  static uint32_t countedChars(const std::string& s) {
+    return static_cast<uint32_t>(std::count_if(s.begin(), s.end(), isCounted));
+  }
+  static uint32_t countedChars(const RubyRun& run) { return run.textCounted ? countedChars(run.baseText) : 0; }
+  static bool isListMarker(const uint32_t cp) { return cp >= LIST_MARKER_BASE; }
+  static uint32_t codepointOf(const ListMarker& marker) {
+    return LIST_MARKER_BASE + (static_cast<uint32_t>(marker.type) << 16) + marker.number;
+  }
+  static ListMarker listMarkerOf(const uint32_t cp) {
+    return {static_cast<CssListStyleType>((cp - LIST_MARKER_BASE) >> 16), static_cast<uint16_t>(cp - LIST_MARKER_BASE)};
+  }
   // Horizontal distance between two column origins, for sizing an inline image in columns.
   int columnAdvancePx() const;
   void setColumnGapPx(int gapPx) { columnGapPx_ = gapPx; }
@@ -459,9 +549,11 @@ class VerticalParsedText {
   uint16_t rubyScale_ = 128;
 
   struct PendingChar {
-    uint32_t codepoint{};
-    uint32_t paragraphIndex : 27 = 0;
+    uint32_t codepoint : 24 = 0;  // a character, or an image or list marker
+    uint32_t listRows : 8 = 0;    // see RubyRun::listRows
+    uint32_t paragraphIndex : 18 = 0;
     uint32_t fontSlot : 5 = 0;  // see VerticalGlyph::fontSlot
+    uint32_t linkId : 8 = 0;    // see VerticalGlyph::linkId
     uint32_t byteOffset{};
     uint8_t style{};
     uint8_t emphasis : 1 = 0;
@@ -526,7 +618,7 @@ class VerticalParsedText {
   std::vector<VerticalBlockParams> blockParamsQueue_;  // FIFO, one entry per markBlockStart
   bool blockOpen_ = false;                             // a markBlockStart with no markBlockEnd yet
   VerticalBlockParams activeBlock_;                    // valid while inBox_
-  bool blockContinuationColumn_ = false;               // current column wraps mid-paragraph
+  uint8_t listRows_ = 0;  // RubyRun::listRows of the paragraph being placed, capped to the column
   // Geometry snapshot from the last layoutPages() call so finalizePendingPage() (called outside
   // layoutPages) can still close an open box rect on the final page.
   int boxGeomCellPx_ = 0;
@@ -565,6 +657,9 @@ class VerticalParsedText {
   int columnXDelta(const uint16_t (&widths)[MAX_PAGE_COLUMNS], const VerticalGlyph& g) const;
   // Moves every glyph of a finished page to its column's real place.
   void resolveColumnX(VerticalPage& p) const;
+  void spreadPageToFoot(VerticalPage& pg, uint16_t columns);
+  // Ends pendingPage_: the chapter's last page, or one that something else follows (an image page).
+  void closeLastPage();
   void clearColumnWidths();
   void alignBlockColumns(VerticalPage& p, uint16_t startCol, uint16_t endCol) const;
   static uint16_t lastBlockColumn(const VerticalPage& p, uint16_t startCol);
@@ -587,8 +682,10 @@ class VerticalParsedText {
   bool pendingTrailingBreak_ = false;
   uint16_t pendingColumn_ = 0;
   uint16_t pendingRow_ = 0;
-  int pendingRowY_ = 0;         // pixel top of the next cell in the pending column, carried like the row
-  int pendingLastCellTop_ = 0;  // cell top of the last glyph placed, for rules that add to its column
+  uint16_t pendingStartRow_ = 0;  // the row the pending column's text starts at
+  int pendingRowY_ = 0;           // pixel top of the next cell in the pending column, carried like the row
+  // Cell top of the last glyph placed, of a sideways run its last cell's: for rules that add to its column.
+  int pendingLastCellTop_ = 0;
   // The current column's slide (see layoutPages()): carried like the row, or a batch boundary
   // inside a slid column drops it and the next glyph lands on the one before (#415).
   int pendingColumnYShift_ = 0;

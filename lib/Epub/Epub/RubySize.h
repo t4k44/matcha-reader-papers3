@@ -1,5 +1,7 @@
 #pragma once
 
+#include <strings.h>
+
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -37,20 +39,5 @@ constexpr int verticalColumnGapPx(const int emPx, const int quarterEms, const bo
 // Class the Matcha furigana tools put on the <ruby> they generate, so the reader can hide it
 // and keep the book's own ruby.
 inline constexpr const char* GENERATED_CLASS = "mr-gen";
-
-// Whether an element's attributes (expat name/value pairs) carry GENERATED_CLASS.
-inline bool hasGeneratedClass(const char* const* atts) {
-  if (atts == nullptr) return false;
-  const size_t len = strlen(GENERATED_CLASS);
-  for (int i = 0; atts[i]; i += 2) {
-    if (strcmp(atts[i], "class") != 0) continue;
-    for (const char* p = atts[i + 1]; (p = strstr(p, GENERATED_CLASS)) != nullptr; p += len) {
-      const bool startOk = p == atts[i + 1] || p[-1] == ' ' || p[-1] == '\t';
-      const char end = p[len];
-      if (startOk && (end == '\0' || end == ' ' || end == '\t')) return true;
-    }
-  }
-  return false;
-}
 
 }  // namespace ruby

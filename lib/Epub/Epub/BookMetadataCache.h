@@ -2,10 +2,12 @@
 
 #include <BufferedFile.h>
 #include <HalStorage.h>
+#include <PathIndexEntry.h>
 
 #include <algorithm>
 #include <deque>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -74,16 +76,11 @@ class BookMetadataCache {
 
   // Index for fast href→spineIndex lookup. Exists only during the TOC pass; a bare deque member
   // would hold its first node for every open book.
-  struct SpineHrefIndexEntry {
-    uint64_t hrefHash;  // FNV-1a 64-bit hash
-    uint16_t hrefLen;   // length for collision reduction
-    int16_t spineIndex;
-  };
-  std::unique_ptr<std::deque<SpineHrefIndexEntry>> spineHrefIndex;
+  std::unique_ptr<std::deque<PathIndexEntry>> spineHrefIndex;
   // Without the index: the spine entry the file is positioned at, and the last match, which
   // TOC entries for several anchors in one document repeat.
   uint16_t sequentialSpineCursor = 0;
-  SpineHrefIndexEntry lastTocMatch{0, 0, -1};
+  std::optional<PathIndexEntry> lastTocMatch;
 
   static constexpr uint16_t LARGE_SPINE_THRESHOLD = 400;
   // The TOC pass resolves every entry's href to a spine index. Without the hash index each entry
@@ -94,20 +91,11 @@ class BookMetadataCache {
   // an uncapped index took 86 KB for 5,000 items, and a deque growth failure aborts the device.
   static constexpr uint16_t MAX_SPINE_HREF_INDEX_ENTRIES = 512;
 
-  // FNV-1a 64-bit hash function
-  static uint64_t fnvHash64(const std::string& s) {
-    uint64_t hash = 14695981039346656037ull;
-    for (char c : s) {
-      hash ^= static_cast<uint8_t>(c);
-      hash *= 1099511628211ull;
-    }
-    return hash;
-  }
-
   uint32_t writeSpineEntry(HalFile& file, const SpineEntry& entry) const;
   uint32_t writeTocEntry(HalFile& file, const TocEntry& entry) const;
   SpineEntry readSpineEntry(HalFile& file) const;
   TocEntry readTocEntry(HalFile& file) const;
+  uint8_t tocReadTries() const;
 
  public:
   BookMetadata coreMetadata;
@@ -142,4 +130,14 @@ class BookMetadataCache {
   int getSpineCount() const { return spineCount; }
   int getTocCount() const { return tocCount; }
   bool isLoaded() const { return loaded; }
+  // Failed reads of an empty table of contents after which no more are made.
+  static constexpr uint8_t TOC_READ_TRIES = 3;
+  // A loaded cache with an empty table of contents to read again: an older parser may have missed it (a nav
+  // document with attributes in capitals). False once a read completed or TOC_READ_TRIES reads failed.
+  bool tocNeedsReread() const;
+  // Records a read of the table of contents that left it empty: complete (the book has none) or failed (it may
+  // have one; heap, card or parse error). A cancelled read is not recorded.
+  void recordTocRead(bool complete) const;
+  // Forgets the recorded reads, before a new book.bin is built.
+  void clearTocReads() const;
 };

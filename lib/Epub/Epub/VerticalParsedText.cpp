@@ -336,7 +336,7 @@ void VerticalParsedText::addParagraph(const std::string& utf8Text) {
     // there is no chapter-wide position to attribute it to. Only the annotated path (the one
     // the real chapter build uses) carries offsets.
     stream_.push_back(
-        PendingChar{Kinsoku::verticalFormOf(cp), paragraphIndex, 0, static_cast<uint32_t>(i), 0, false, 0});
+        PendingChar{Kinsoku::verticalFormOf(cp), 0, paragraphIndex, 0, 0, static_cast<uint32_t>(i), 0, false, 0});
     i += consumed;
   }
 }
@@ -387,6 +387,17 @@ void VerticalParsedText::addAnnotatedParagraph(const std::vector<RubyRun>& runs,
   }
 
   for (const auto& run : runs) {
+    if (run.marker.visible()) {
+      if (!canPushStreamChar()) return;
+      PendingChar pc;
+      pc.codepoint = codepointOf(run.marker);
+      pc.listRows = run.listRows;
+      pc.paragraphIndex = paragraphIndex;
+      pc.scale8 = run.scale8;
+      pc.visibleTextOffset = run.visibleTextOffset;
+      stream_.push_back(pc);
+      continue;
+    }
     if (run.baseText.empty()) continue;
 
     // Decode base text into codepoints, then distribute ruby across them. The scratch vectors are
@@ -396,10 +407,9 @@ void VerticalParsedText::addAnnotatedParagraph(const std::vector<RubyRun>& runs,
     std::vector<size_t>& baseOffsets = scratchOffsets_;
     std::vector<uint32_t>& baseCps = scratchCps_;
     // Source codepoint index of each kept base character, relative to the run's first codepoint.
-    // Counted over EVERY decoded codepoint, including the newlines/tabs dropped below and the
-    // second half of a composed kana diacritic -- the extractor's visible-text counter advances
-    // for those too, so skipping them here would drift the two counts apart character by
-    // character. Parallel to baseCps/baseOffsets.
+    // Counted over EVERY decoded codepoint but <br> and the layout marks, including the newlines/tabs dropped below and
+    // the second half of a composed kana diacritic -- the extractor's visible-text counter advances for those too, so
+    // skipping them here would drift the two counts apart character by character. Parallel to baseCps/baseOffsets.
     std::vector<uint32_t>& baseCpIndex = scratchCpIndex_;
     std::vector<size_t>& breakBeforeBaseIndex = scratchBreaks_;
     baseOffsets.clear();
@@ -412,13 +422,15 @@ void VerticalParsedText::addAnnotatedParagraph(const std::vector<RubyRun>& runs,
     reserveIfAffordable(baseOffsets, maxEntries);
     reserveIfAffordable(baseCps, maxEntries);
     reserveIfAffordable(baseCpIndex, maxEntries);
+    size_t firstLineEnd = SIZE_MAX;  // text-indent is for what comes before the first <br>
     {
       size_t i = 0;
       uint32_t cpIndex = 0;
       while (i < run.baseText.size()) {
         size_t consumed = 1;
         const uint32_t cp = decodeUtf8At(run.baseText, i, &consumed);
-        const uint32_t thisCpIndex = cpIndex++;
+        const uint32_t thisCpIndex = cpIndex;
+        if (run.textCounted && isCountedCodepoint(cp)) cpIndex++;
         // The reserves above are skipped when they don't fit, which leaves these vectors growing by
         // doubling through the THROWING operator new -- it aborts the device under -fno-exceptions
         // rather than returning null (observed: a furigana-dense chapter entered this function at
@@ -438,14 +450,18 @@ void VerticalParsedText::addAnnotatedParagraph(const std::vector<RubyRun>& runs,
             continue;
           }
         }
-        if (cp == '\n' || cp == '\r') {
+        if (cp == '\n' || cp == '\r' || cp == LINE_BREAK) {
+          if (cp == LINE_BREAK) firstLineEnd = std::min(firstLineEnd, baseCps.size());
           if (breakBeforeBaseIndex.empty() || breakBeforeBaseIndex.back() != baseCps.size()) {
             breakBeforeBaseIndex.push_back(baseCps.size());
           }
           i += consumed;
           continue;
         }
-        if (cp == '\t') {
+        // A blank line before any text has no page to be on.
+        const bool atPageStart = stream_.empty() && baseCps.empty() &&
+                                 (!pendingPageValid_ || (pendingPage_.glyphs.empty() && pendingColumn_ == 0));
+        if (cp == '\t' || cp == NO_LINE || (cp == BLANK_LINE && atPageStart)) {
           i += consumed;
           continue;
         }
@@ -473,13 +489,10 @@ void VerticalParsedText::addAnnotatedParagraph(const std::vector<RubyRun>& runs,
     if (run.rubyText.empty()) {
       for (size_t k = 0; k < baseCps.size(); k++) {
         if (!canPushStreamChar()) return;
-        PendingChar pc{Kinsoku::verticalFormOf(baseCps[k]),
-                       paragraphIndex,
-                       run.fontSlot,
-                       static_cast<uint32_t>(baseOffsets[k]),
-                       run.style,
-                       run.emphasis,
-                       run.indentQuarters};
+        PendingChar pc{
+            Kinsoku::verticalFormOf(baseCps[k]),   run.listRows, paragraphIndex, run.fontSlot,      run.linkId,
+            static_cast<uint32_t>(baseOffsets[k]), run.style,    run.emphasis,   run.indentQuarters};
+        if (k >= firstLineEnd) pc.indentQuarters = 0;
         pc.scale8 = run.scale8;
         pc.visibleTextOffset = run.visibleTextOffset + baseCpIndex[k];
         stream_.push_back(pc);
@@ -517,13 +530,9 @@ void VerticalParsedText::addAnnotatedParagraph(const std::vector<RubyRun>& runs,
         // column and the renderer sets the annotation over the whole group (JLREQ 3.3.6). Each
         // still carries its share, which keeps a group split across a page drawable.
         const uint8_t style = k > 0 ? static_cast<uint8_t>(run.style | EpdFontFamily::RUBY_CONTINUE) : run.style;
-        PendingChar pc{Kinsoku::verticalFormOf(baseCps[k]),
-                       paragraphIndex,
-                       run.fontSlot,
-                       static_cast<uint32_t>(baseOffsets[k]),
-                       style,
-                       run.emphasis,
-                       run.indentQuarters};
+        PendingChar pc{
+            Kinsoku::verticalFormOf(baseCps[k]),   run.listRows, paragraphIndex, run.fontSlot,      run.linkId,
+            static_cast<uint32_t>(baseOffsets[k]), style,        run.emphasis,   run.indentQuarters};
         pc.scale8 = run.scale8;
         pc.visibleTextOffset = run.visibleTextOffset + baseCpIndex[k];
         setRuby(pc, slice.data(), slice.size());

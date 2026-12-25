@@ -83,7 +83,6 @@ void FontCacheManager::releaseRenderMemory() {
 }
 
 void FontCacheManager::releaseAllFontMemory() {
-  if (releaseCb_) releaseCb_(releaseCtx_);
   clearCache();
   // The emergency path also surrenders the persistent advance tables (up to ~6KB per active
   // style per font since the 1536-entry cap): they are pure measurement caches that rebuild
@@ -139,6 +138,19 @@ bool FontCacheManager::prewarmCache(int fontId, const char* utf8Text, uint8_t st
       if (styleMask & (1 << i)) {
         const bool stepOk = accumulate ? tit->second->addCoverage(utf8Text, i) : tit->second->build(utf8Text, i);
         ok = ok && stepOk;
+      }
+    }
+    // A .cpfont companion draws what the face lacks: load it once here, as for an SD font below. Always
+    // accumulate, as the face keeps its glyphs too: the next page must not evict this one's letters.
+    if (fallbackSdFont_) {
+      std::string missing;
+      const auto* p = reinterpret_cast<const unsigned char*>(utf8Text);
+      while (const uint32_t cp = utf8NextCodepoint(&p)) {
+        if (!tit->second->coversCodepoint(cp)) appendUtf8(missing, cp);
+      }
+      if (!missing.empty()) {
+        fallbackSdFont_->prewarm(missing.c_str(), styleMask, /*metadataOnly=*/false, /*loadKernLig=*/true,
+                                 /*accumulate=*/true);
       }
     }
     return ok;
@@ -214,13 +226,6 @@ int FontCacheManager::getIdleLookaheadPages(const int fontId) const {
 #endif
 }
 
-void FontCacheManager::resetStats() {
-  if (fontDecompressor_) fontDecompressor_->resetStats();
-  for (auto& [id, font] : sdCardFonts_) {
-    font->resetStats();
-  }
-}
-
 bool FontCacheManager::isScanning() const { return scanMode_ == ScanMode::Scanning; }
 
 uint8_t FontCacheManager::resolveScanStyle(int fontId, EpdFontFamily::Style style) const {
@@ -256,11 +261,13 @@ void FontCacheManager::recordText(const char* text, int fontId, EpdFontFamily::S
 
   const uint8_t resolvedStyle = resolveScanStyle(fontId, style);
   const uint8_t group = fontSlot * 4 + resolvedStyle;
+  const bool smallCaps = EpdFontFamily::isSmallCaps(style);
   const unsigned char* cursor = reinterpret_cast<const unsigned char*>(text);
   while (*cursor) {
-    const uint32_t codepoint = utf8NextCodepoint(&cursor);
+    uint32_t codepoint = utf8NextCodepoint(&cursor);
     if (codepoint == 0) break;
-    if (shaping::isPositionToken(codepoint)) continue;  // modifies the next glyph; has no glyph of its own
+    if (smallCaps) codepoint = utf8SmallCapsUpper(codepoint);  // small caps draw the capital
+    if (shaping::isPositionToken(codepoint)) continue;         // modifies the next glyph; has no glyph of its own
 
     const uint32_t packed = (static_cast<uint32_t>(fontSlot) << SCAN_FONT_SHIFT) |
                             (static_cast<uint32_t>(resolvedStyle) << SCAN_STYLE_SHIFT) | codepoint;
@@ -292,10 +299,7 @@ void FontCacheManager::recordText(const char* text, int fontId, EpdFontFamily::S
 FontCacheManager::PrewarmScope::PrewarmScope(FontCacheManager& manager, const bool accumulate)
     : manager_(&manager), accumulate_(accumulate) {
   manager_->scanMode_ = ScanMode::Scanning;
-  if (!accumulate_) {
-    manager_->clearCache();
-    manager_->resetStats();
-  }
+  if (!accumulate_) manager_->clearCache();
   manager_->scanCodepointCount_ = 0;
   manager_->scanFontCount_ = 0;
   manager_->scanOverflowWarned_ = false;

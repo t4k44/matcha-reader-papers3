@@ -139,14 +139,12 @@ void OpdsServerListActivity::handleSelection() {
     if (nav.selected < serverCount) {
       const auto* server = OPDS_STORE.getServer(static_cast<size_t>(nav.selected));
       if (server) {
-        activityManager.replaceActivity(std::make_unique<OpdsBookBrowserActivity>(renderer, mappedInput, *server));
+        auto browser = makeUniqueNoThrow<OpdsBookBrowserActivity>(renderer, mappedInput, *server);
+        if (!browser) return showLowMemory();
+        activityManager.replaceActivity(std::move(browser));
       }
     } else {
       auto editor = makeUniqueNoThrow<OpdsSettingsActivity>(renderer, mappedInput, -1);
-      if (!editor) {
-        LOG_ERR("OPS", "OOM: OPDS settings activity");
-        return;
-      }
       startActivityForResult(std::move(editor), [this](const ActivityResult&) {
         OPDS_STORE.loadFromFile();
         rebuildRowItems();
@@ -168,8 +166,8 @@ void OpdsServerListActivity::handleSelection() {
       }
     };
     startActivityForResult(
-        std::make_unique<KeyboardEntryActivity>(renderer, mappedInput, tr(STR_OPDS_DOWNLOAD_FOLDER),
-                                                std::string(SETTINGS.opdsDownloadFolder), 63, InputType::Text),
+        makeUniqueNoThrow<KeyboardEntryActivity>(renderer, mappedInput, tr(STR_OPDS_DOWNLOAD_FOLDER),
+                                                 std::string(SETTINGS.opdsDownloadFolder), 63, InputType::Text),
         folderHandler);
     return;
   }
@@ -196,29 +194,18 @@ void OpdsServerListActivity::handleSelection() {
   };
 
   if (nav.selected < serverCount) {
-    startActivityForResult(std::make_unique<OpdsSettingsActivity>(renderer, mappedInput, nav.selected), resultHandler);
+    startActivityForResult(makeUniqueNoThrow<OpdsSettingsActivity>(renderer, mappedInput, nav.selected), resultHandler);
   } else {
-    startActivityForResult(std::make_unique<OpdsSettingsActivity>(renderer, mappedInput, -1), resultHandler);
+    startActivityForResult(makeUniqueNoThrow<OpdsSettingsActivity>(renderer, mappedInput, -1), resultHandler);
   }
 }
 
 void OpdsServerListActivity::buildScreen(UiScreen& screen) {
-  const auto& metrics = UITheme::getInstance().getMetrics();
-  // Content below the GUI.drawHeader band, above the button hints; derived
-  // from the safe area so board bezel insets apply (same as LanguageSelect).
-  const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
   if (inTransferTab()) {
     // Above the bottom bar that replaces the button hints.
-    screen.setContentMarginFromScreen(fui::Insets{static_cast<int16_t>(metrics.topPadding + metrics.headerHeight), 0,
-                                                  static_cast<int16_t>(HomeTabBar::bottomInset()), 0});
-    screen.spacer(static_cast<int16_t>(UITheme::gapBelowHeader()));
+    screen.setContentMarginFromScreen(fullWidthContentMargin(HomeTabBar::bottomInset()));
   } else {
-    screen.setContentMarginFromScreen(fui::Insets{
-        static_cast<int16_t>(safe.y + metrics.topPadding + metrics.headerHeight),
-        static_cast<int16_t>(renderer.getScreenWidth() - (safe.x + safe.width)),
-        static_cast<int16_t>(renderer.getScreenHeight() - (safe.y + safe.height) + metrics.buttonHintsHeight),
-        static_cast<int16_t>(safe.x)});
-    screen.spacer(static_cast<int16_t>(UITheme::gapBelowHeader()));
+    screen.setContentMarginFromScreen(safeAreaContentMargin(renderer));
   }
 
   const int itemCount = getItemCount();
@@ -238,11 +225,10 @@ void OpdsServerListActivity::buildScreen(UiScreen& screen) {
     rowItems_[serverCount + 2].subtitle = I18N.get(opdsFormatLabel(SETTINGS.opdsFilenameFormat));
   }
 
-  fui::ListProps props;
+  fui::ListProps props = makeListProps();
   props.items = rowItems_.data();
   props.count = static_cast<uint16_t>(rowItems_.size());
   props.action = ACTION_ROW;
-  props.inputMask = fui::InputTouch;  // physical buttons stay in loop()
   syncListViewport(screen, props);
   screen.list(props);
 }

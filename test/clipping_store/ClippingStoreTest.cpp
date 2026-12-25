@@ -2,6 +2,9 @@
 #include <HalStorage.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cstring>
+
 namespace {
 using Result = ClippingStore::AddResult;
 Result add(ClippingStore& store, const std::string& text = "one", const char* title = "Chapter") {
@@ -53,6 +56,36 @@ TEST(ClippingStore, AllocationFailureKeepsOldIndexAndUnloadReleasesIt) {
   EXPECT_EQ(store.clippingAt(0), nullptr);
   EXPECT_TRUE(store.loadForBook("/book.epub", "Book", "Author", "epub"));
   EXPECT_EQ(store.clippingCount(), 16u);
+}
+
+TEST(ClippingStore, NewClippingIsCountedOnlyOnceItIsSaved) {
+  fake::reset();
+  static ClippingStore store;
+  static size_t mostCounted;
+  ASSERT_TRUE(store.loadForBook("/book.epub", "Book", "Author", "epub"));
+  ASSERT_EQ(add(store), Result::Added);
+  fake::onWrite = [] { mostCounted = std::max(mostCounted, store.clippingCount()); };
+
+  for (const bool failed : {true, false}) {
+    mostCounted = 0;
+    fake::failWrite = failed ? 5 : -1;
+    EXPECT_EQ(add(store, "two"), failed ? Result::SaveFailed : Result::Added);
+    EXPECT_EQ(mostCounted, 1u);
+    EXPECT_EQ(store.clippingCount(), failed ? 1u : 2u);
+  }
+
+  Clipping remote;
+  strcpy(remote.id, "remote");
+  mostCounted = 0;
+  EXPECT_TRUE(store.applyRemote(remote, "three", false));
+  EXPECT_EQ(mostCounted, 2u);
+  EXPECT_EQ(store.clippingCount(), 3u);
+  store.unload();
+  ASSERT_TRUE(store.loadForBook("/book.epub", "Book", "Author", "epub"));
+  std::string text;
+  EXPECT_TRUE(store.readClippingText(2, text));
+  EXPECT_EQ(text, "three");
+  store.unload();
 }
 
 TEST(ClippingStore, CountLimitAndHeaderLimitsRoundTrip) {
@@ -257,6 +290,29 @@ TEST(ClippingStore, MovesFolderWithClipsAndDeletionJournalAndRollsBackFailure) {
   }
 }
 
+// A folder listing that ends early (low heap) would leave clippings under the old name: the move is undone.
+TEST(ClippingStore, AFolderListingCutShortUndoesTheMove) {
+  fake::reset();
+  fake::add("/books/a.epub");
+  fake::add("/books/b.epub");
+  ClippingStore store;
+  for (const char* book : {"/books/a.epub", "/books/b.epub"}) {
+    ASSERT_TRUE(store.loadForBook(book, "Book", "", "epub"));
+    ASSERT_EQ(add(store), Result::Added);
+    store.unload();
+  }
+  fake::cutListingPath = "/books";
+  EXPECT_FALSE(ClippingStore::moveBook("/books", "/renamed"));
+  EXPECT_TRUE(Storage.exists("/books/a.epub"));
+  EXPECT_FALSE(Storage.exists("/renamed/a.epub"));
+  fake::cutListingPath.clear();
+  for (const char* book : {"/books/a.epub", "/books/b.epub"}) {
+    ASSERT_TRUE(store.loadForBook(book, "", "", "epub"));
+    EXPECT_EQ(store.clippingCount(), 1u) << book;
+    store.unload();
+  }
+}
+
 TEST(ClippingStore, MoveRefusesExistingDestinationHistoryAndDeleteCleansSidecars) {
   fake::reset();
   fake::add("/one.epub");
@@ -280,4 +336,47 @@ TEST(ClippingStore, MoveRefusesExistingDestinationHistoryAndDeleteCleansSidecars
   EXPECT_FALSE(Storage.exists((path + ".deleted").c_str()));
   EXPECT_FALSE(Storage.exists((path + ".bak").c_str()));
   EXPECT_FALSE(Storage.exists((path + ".tmp").c_str()));
+}
+
+// A clipping saved by older firmware is unchecked until a vertical chapter checks it; a new one is checked.
+TEST(ClippingStore, OffsetsCheckedRoundTripsAndOlderFilesAreUnchecked) {
+  fake::reset();
+  ClippingStore store;
+  ASSERT_TRUE(store.loadForBook("/book.epub", "Book", "Author", "epub"));
+  ASSERT_EQ(add(store), Result::Added);
+  ASSERT_EQ(add(store, "two"), Result::Added);
+  EXPECT_TRUE(store.clippingAt(0)->offsetsChecked);
+  store.unload();
+
+  // The same file as version 4, which has no offsetsChecked byte before the chapter title.
+  auto& bytes = fake::files.at(storePath())->bytes;
+  const auto v5 = bytes;
+  ASSERT_EQ(bytes[0], 5);
+  bytes[0] = 4;
+  for (size_t i = bytes.size(); i-- > 1;) {
+    if (bytes[i] == 'C' &&
+        std::equal(bytes.begin() + static_cast<long>(i), bytes.begin() + static_cast<long>(i) + 7, "Chapter")) {
+      ASSERT_EQ(bytes[i - 1], 1);
+      bytes.erase(bytes.begin() + static_cast<long>(--i));
+    }
+  }
+  ASSERT_EQ(bytes.size(), v5.size() - 2);
+  ASSERT_TRUE(store.loadForBook("/book.epub", "Book", "Author", "epub"));
+  ASSERT_EQ(store.clippingCount(), 2u);
+  EXPECT_FALSE(store.clippingAt(0)->offsetsChecked);
+  EXPECT_FALSE(store.clippingAt(1)->offsetsChecked);
+  std::string text;
+  ASSERT_TRUE(store.readClippingText(1, text));
+  EXPECT_EQ(text, "two");
+
+  store.setOffsetsChecked(1, 5, 8);
+  ASSERT_TRUE(store.saveToFile());
+  store.unload();
+  ASSERT_TRUE(store.loadForBook("/book.epub", "Book", "Author", "epub"));
+  EXPECT_FALSE(store.clippingAt(0)->offsetsChecked);
+  EXPECT_TRUE(store.clippingAt(1)->offsetsChecked);
+  EXPECT_EQ(store.clippingAt(1)->startOffset, 5u);
+  EXPECT_EQ(store.clippingAt(1)->endOffset, 8u);
+  ASSERT_TRUE(store.readClippingText(1, text));
+  EXPECT_EQ(text, "two");
 }

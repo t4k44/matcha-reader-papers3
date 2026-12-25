@@ -1,16 +1,21 @@
 #pragma once
 
 #include <Epub.h>
-#include <Epub/PageLink.h>
 #include <Logging.h>
 
+#include <algorithm>
 #include <optional>
-#include <vector>
 
 #include "FuriganaProgressByte.h"
-#include "ProgressFile.h"
+#include "util/ProgressFile.h"
 
 namespace EpubReaderUtils {
+
+// Book percent as shown and saved. 100 only at the book's end: rounding must not report a long
+// book finished early.
+inline int shownBookPercent(const float percent) {
+  return percent >= 100.0f ? 100 : std::clamp(static_cast<int>(percent + 0.5f), 0, 99);
+}
 
 // Persists reader progress for an EPUB to its cache directory. Returns true on success.
 inline bool saveProgress(const Epub& epub, int spineIndex, int pageNumber, int pageCount, int8_t verticalOverride,
@@ -25,8 +30,8 @@ inline bool saveProgress(const Epub& epub, int spineIndex, int pageNumber, int p
   // readers then fall back to the legacy byte-weighted computation. Old 8-byte files stay valid.
   // data[9..12]: content-based visible-text offset (upstream #2805), written only when known;
   // presence is signaled by file size >= 13. Kept AFTER the fork's vertical/furigana/percent
-  // bytes so older fork progress files parse unchanged.
-  uint8_t data[13];
+  // bytes so older fork progress files parse unchanged. data[13]: see ProgressFile::CHECKED_OFFSET_SIZE.
+  uint8_t data[ProgressFile::CHECKED_OFFSET_SIZE];
   data[0] = spineIndex & 0xFF;
   data[1] = (spineIndex >> 8) & 0xFF;
   data[2] = pageNumber & 0xFF;
@@ -42,6 +47,7 @@ inline bool saveProgress(const Epub& epub, int spineIndex, int pageNumber, int p
     data[10] = (*visibleTextOffset >> 8) & 0xFF;
     data[11] = (*visibleTextOffset >> 16) & 0xFF;
     data[12] = (*visibleTextOffset >> 24) & 0xFF;
+    data[13] = 1;
     dataSize = sizeof(data);
   }
   if (!ProgressFile::writeAtomic(epub.getCachePath(), data, dataSize)) {
@@ -52,23 +58,6 @@ inline bool saveProgress(const Epub& epub, int spineIndex, int pageNumber, int p
           pageNumber, verticalOverride, furiganaOverride, visibleTextOffset.has_value() ? 1 : 0,
           visibleTextOffset.value_or(0));
   return true;
-}
-
-inline const PageLink* linkAtPoint(const std::vector<PageLink>& links, const int x, const int y, const int marginLeft,
-                                   const int marginTop) {
-  // Finger slop, plus a floor on the target width: a note marker is often a single superscript
-  // digit only a few pixels wide. The box is never grown vertically beyond its own line, so
-  // taps on the lines above and below still reach the page-turn zones.
-  constexpr int TOUCH_SLOP = 6;
-  constexpr int MIN_TOUCH_WIDTH = 28;
-  const int pageX = x - marginLeft;
-  const int pageY = y - marginTop;
-  for (const auto& link : links) {
-    if (link.contains(pageX, pageY, TOUCH_SLOP, MIN_TOUCH_WIDTH)) {
-      return &link;
-    }
-  }
-  return nullptr;
 }
 
 }  // namespace EpubReaderUtils

@@ -3,6 +3,7 @@
 #include <Epub/RubySize.h>
 #include <GfxRenderer.h>
 #include <I18n.h>
+#include <Logging.h>
 #include <Memory.h>
 #include <VectorFontSupport.h>
 
@@ -20,6 +21,7 @@
 #include "ReaderFontSizes.h"
 #include "ReaderLineSpacing.h"
 #include "SdCardFontSystem.h"
+#include "SettingLabels.h"
 #include "TextSettingsPreview.h"
 #include "activities/ActivityManager.h"
 #include "components/UITheme.h"
@@ -37,9 +39,9 @@ constexpr StrId LAYOUT_ROW_NAME_IDS[] = {
     StrId::STR_EXTRA_SPACING,  StrId::STR_PARAGRAPH_INDENTATION, StrId::STR_ALIGNMENT,
     StrId::STR_SCREEN_MARGIN,  StrId::STR_BOOK_CSS_MARGINS,      StrId::STR_TATEGAKI,
     StrId::STR_FURIGANA_LABEL, StrId::STR_FURIGANA_SIZE,         StrId::STR_LOOKUP_WORD_MARKS};
-// Only Focus Reading shows in the preview; the other Style rows say so in their label.
-constexpr StrId STYLE_ROW_NAME_IDS[] = {StrId::STR_FOCUS_READING, StrId::STR_HYPHENATION_NO_PREVIEW,
-                                        StrId::STR_EMBEDDED_STYLE_NO_PREVIEW, StrId::STR_PUBLISHER_FONTS_NO_PREVIEW,
+// The Style rows that do not show in the preview say so in their label.
+constexpr StrId STYLE_ROW_NAME_IDS[] = {StrId::STR_FOCUS_READING, StrId::STR_READING_GUIDELINES,
+                                        StrId::STR_HYPHENATION_NO_PREVIEW, StrId::STR_EMBEDDED_STYLE_NO_PREVIEW,
                                         StrId::STR_TEXT_AA_NO_PREVIEW};
 
 // Position of the active family within the DISPLAYED list. The list hides the JP
@@ -66,9 +68,6 @@ constexpr StrId WORD_SPACING_IDS[] = {StrId::STR_SPACING_50_PERCENT,  StrId::STR
                                       StrId::STR_SPACING_100_PERCENT, StrId::STR_SPACING_125_PERCENT,
                                       StrId::STR_SPACING_150_PERCENT, StrId::STR_SPACING_175_PERCENT,
                                       StrId::STR_SPACING_200_PERCENT};
-constexpr StrId CHARACTER_SPACING_IDS[] = {StrId::STR_SPACING_MINUS_2, StrId::STR_SPACING_MINUS_1,
-                                           StrId::STR_SPACING_ZERO, StrId::STR_SPACING_PLUS_1,
-                                           StrId::STR_SPACING_PLUS_2};
 // Furigana picker rows, in display order, and the stored value each one sets.
 constexpr StrId FURIGANA_IDS[] = {StrId::STR_FURIGANA_ALL, StrId::STR_FURIGANA_BOOK, StrId::STR_STATE_OFF};
 constexpr uint8_t FURIGANA_VALUES[] = {CrossPointSettings::FURIGANA_ALL, CrossPointSettings::FURIGANA_BOOK,
@@ -83,8 +82,6 @@ int furiganaRow(const uint8_t value) {
 }
 
 constexpr StrId VERTICAL_TEXT_IDS[] = {StrId::STR_VERTICAL_AUTOMATIC, StrId::STR_STATE_ON, StrId::STR_STATE_OFF};
-constexpr StrId ALIGNMENT_IDS[] = {StrId::STR_JUSTIFY, StrId::STR_ALIGN_LEFT, StrId::STR_CENTER, StrId::STR_ALIGN_RIGHT,
-                                   StrId::STR_BOOK_S_STYLE};
 // A Furigana Size index as the percentage it is labelled with.
 unsigned furiganaSizePercent(const int index) {
   return (ruby::scaleForSize(static_cast<uint8_t>(index)) * 100 + 128) / 256;
@@ -177,7 +174,7 @@ void TextSettingsActivity::onEnter() {
   styleHeading_ = upperHeading(tr(STR_STYLE));
   rebuildFamilyList();
   rebuildSizeList();
-  currentFamilyIndex_ = findCurrentFontIndex(fonts_, SETTINGS.sdFontFamilyName, SETTINGS.fontFamily);
+  currentFamilyIndex_ = selectedFontRow();
   rebuildRowItems();
 }
 
@@ -204,7 +201,7 @@ void TextSettingsActivity::onExit() {
 
 void TextSettingsActivity::rebuildFamilyList() {
   fonts_.clear();
-  fonts_.reserve(CrossPointSettings::BUILTIN_FONT_COUNT + (registry_ ? registry_->getFamilyCount() : 0) + 1);
+  fonts_.reserve(CrossPointSettings::BUILTIN_FONT_COUNT + (registry_ ? registry_->getFamilyCount() : 0) + 2);
   fonts_.push_back({I18N.get(StrId::STR_NOTO_SERIF), true, static_cast<uint8_t>(CrossPointSettings::NOTOSERIF)});
   if (registry_) {
     const auto& families = registry_->getFamilies();
@@ -226,10 +223,22 @@ void TextSettingsActivity::rebuildFamilyList() {
                         SdCardFontSystem::pickerLabel(families[i].name, registry_)});
     }
   }
-  // Built-in and SD families sort together by the label shown; Manage Fonts stays last.
+  // Built-in and SD families sort together by the label shown; Book Font goes first, Manage Fonts last.
   std::sort(fonts_.begin(), fonts_.end(),
             [](const FontEntry& a, const FontEntry& b) { return strcasecmp(a.displayName(), b.displayName()) < 0; });
+  if (hasBookFontRow()) {
+    fonts_.insert(fonts_.begin(), {I18N.get(StrId::STR_BOOK_FONT), false, BOOK_FONT_ROW});
+  }
   fonts_.push_back({I18N.get(StrId::STR_MANAGE_FONTS), false, MANAGE_FONTS_ROW});
+}
+
+bool TextSettingsActivity::hasBookFontRow() const {
+  return bookFontOffered_ && CrossPointSettings::bookFontAvailable();
+}
+
+int TextSettingsActivity::selectedFontRow() const {
+  if (hasBookFontRow() && SETTINGS.bookFontSelected()) return 0;
+  return findCurrentFontIndex(fonts_, SETTINGS.sdFontFamilyName, SETTINGS.fontFamily);
 }
 
 // Structural: call only when its backing data (fonts_/sizes_) changes, never from
@@ -312,14 +321,18 @@ void TextSettingsActivity::activateIndex(const int index) {
                    [](const FontEntry& font) { return std::string(font.displayName()); });
     optionPopup_.show(StrId::STR_FONT, std::move(options), currentFamilyIndex_, [this](const int idx) {
       if (isManageFontsRow(idx)) {
-        startActivityForResult(
-            std::make_unique<FontDownloadActivity>(renderer, mappedInput), [this](const ActivityResult&) {
-              // Fonts may have been installed or deleted while we were away.
-              rebuildFamilyList();
-              currentFamilyIndex_ = findCurrentFontIndex(fonts_, SETTINGS.sdFontFamilyName, SETTINGS.fontFamily);
-              rebuildSizeList();
-              requestUpdate();
-            });
+        auto fontDownload = makeUniqueNoThrow<FontDownloadActivity>(renderer, mappedInput);
+        if (!fontDownload) {
+          LOG_ERR("TXTSET", "OOM: font download screen");
+          return;
+        }
+        startActivityForResult(std::move(fontDownload), [this](const ActivityResult&) {
+          // Fonts may have been installed or deleted while we were away.
+          rebuildFamilyList();
+          currentFamilyIndex_ = selectedFontRow();
+          rebuildSizeList();
+          requestUpdate();
+        });
       } else if (idx != currentFamilyIndex_ || (fonts_[idx].isBuiltin && SETTINGS.sdFontFamilyName[0] != '\0')) {
         // A builtin row can show while a saved SD family waits for a rescan: picking it clears that.
         applyFamily(idx);
@@ -378,12 +391,11 @@ void TextSettingsActivity::buildScreen(UiScreen& screen) {
     rowItems_[i].value = rowValues_[i].empty() ? nullptr : rowValues_[i].c_str();
   }
 
-  fui::ListProps props;
+  fui::ListProps props = makeListProps();
   props.items = rowItems_.data();
   props.count = static_cast<uint16_t>(rowItems_.size());
   props.action = ACTION_ROW;
-  props.inputMask = fui::InputTouch;  // physical buttons stay in loop()
-  props.valueInset = 8;               // air between the value and the row edge
+  props.valueInset = 8;  // air between the value and the row edge
   applySwitchStyle(props);
   // Titles match the value's font size (smallText) so both sides of a row
   // read as one unit; labels that still don't fit wrap onto a second line.
@@ -460,6 +472,14 @@ void TextSettingsActivity::render(RenderLock&& lock) {
 void TextSettingsActivity::applyFamily(int listIndex) {
   RenderLock lock;
   const auto& font = fonts_[listIndex];
+  if (font.settingIndex == BOOK_FONT_ROW) {
+    // The family stays: it draws books that ship no fonts, and the preview.
+    SETTINGS.publisherFonts = 1;
+    currentFamilyIndex_ = listIndex;
+    return;
+  }
+  const uint8_t bookFontBefore = SETTINGS.publisherFonts;
+  SETTINGS.publisherFonts = 0;
   if (font.isBuiltin) {
     SETTINGS.fontFamily = font.settingIndex;
     SETTINGS.sdFontFamilyName[0] = '\0';
@@ -472,8 +492,10 @@ void TextSettingsActivity::applyFamily(int listIndex) {
     }
   }
   // A failed load clears the selection, so read back what is loaded rather than assume the pick.
-  currentFamilyIndex_ = findCurrentFontIndex(fonts_, SETTINGS.sdFontFamilyName, SETTINGS.fontFamily);
+  currentFamilyIndex_ = selectedFontRow();
   if (currentFamilyIndex_ != listIndex) {
+    SETTINGS.publisherFonts = bookFontBefore;
+    currentFamilyIndex_ = selectedFontRow();
     rebuildSizeList();
     return;
   }
@@ -633,15 +655,15 @@ bool TextSettingsActivity::styleRowIsSwitch(const int row, bool& checked) const 
     case StyleRow::FocusReading:
       checked = SETTINGS.focusReadingEnabled != 0;
       return true;
+    case StyleRow::ReadingGuidelines:
+      checked = SETTINGS.readingGuidelinesEnabled != 0;
+      return true;
     case StyleRow::Hyphenation:
       if (hyphenationPackMissing_) return false;  // reads "Download" instead
       checked = SETTINGS.hyphenationEnabled != 0;
       return true;
     case StyleRow::EmbeddedStyle:
       checked = SETTINGS.embeddedStyle != 0;
-      return true;
-    case StyleRow::PublisherFonts:
-      checked = SETTINGS.publisherFonts != 0;
       return true;
     case StyleRow::AntiAliasing:
       checked = SETTINGS.textAntiAliasing != 0;
@@ -699,6 +721,9 @@ void TextSettingsActivity::confirmStyleRow(int row) {
     case StyleRow::FocusReading:
       SETTINGS.focusReadingEnabled = !SETTINGS.focusReadingEnabled;
       break;
+    case StyleRow::ReadingGuidelines:
+      SETTINGS.readingGuidelinesEnabled = !SETTINGS.readingGuidelinesEnabled;
+      break;
     case StyleRow::Hyphenation:
       if (hyphenationPackMissing_) {
         // On, so the reader saves it to this book as it closes for the download.
@@ -713,9 +738,6 @@ void TextSettingsActivity::confirmStyleRow(int row) {
       break;
     case StyleRow::EmbeddedStyle:
       SETTINGS.embeddedStyle = !SETTINGS.embeddedStyle;
-      break;
-    case StyleRow::PublisherFonts:
-      SETTINGS.publisherFonts = !SETTINGS.publisherFonts;
       break;
     case StyleRow::AntiAliasing:
       SETTINGS.textAntiAliasing = !SETTINGS.textAntiAliasing;
@@ -789,14 +811,10 @@ int TextSettingsActivity::visibleStyleRows(StyleRow* out) const {
     if (out) out[count] = row;
     count++;
   };
-  if (!cjkBook_) {
-    add(StyleRow::FocusReading);
-    add(StyleRow::Hyphenation);
-  }
+  if (!cjkBook_) add(StyleRow::FocusReading);
+  add(StyleRow::ReadingGuidelines);
+  if (!cjkBook_) add(StyleRow::Hyphenation);
   add(StyleRow::EmbeddedStyle);
-#if CROSSPOINT_VECTOR_FONTS
-  add(StyleRow::PublisherFonts);
-#endif
   add(StyleRow::AntiAliasing);
   return count;
 }

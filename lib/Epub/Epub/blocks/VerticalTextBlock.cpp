@@ -9,13 +9,12 @@
 
 #include "../BookFontMap.h"
 #include "../RubyText.h"
+#include "../VerticalGuidelines.h"
 #include "GfxRenderer.h"
 #include "ImageBlock.h"
 #include "Kinsoku.h"
 
 namespace {
-constexpr int kNoStyle = 0;
-
 // An inline image glyph: its text is "path\tsrc\twidth\theight", already placed by the layout.
 void drawInlineImage(GfxRenderer& renderer, const VerticalPage& page, const VerticalGlyph& g, const int x,
                      const int y) {
@@ -80,6 +79,49 @@ SizedCell sizedCell(const SizedCell& body, const uint8_t scale8) {
   c.ascender = c.at(body.ascender);
   c.baselineInCell = c.at(body.baselineInCell);
   return c;
+}
+
+// A list item's marker or one character of it, centred in its cell. Bullets are drawn as shapes: many fonts
+// lack some of them.
+void drawListMarker(GfxRenderer& renderer, const int fontId, const char* text, const int cellLeft, const int cellTop,
+                    const SizedCell& sized, const bool black) {
+  const auto* p = reinterpret_cast<const unsigned char*>(text);
+  const uint32_t first = utf8NextCodepoint(&p);
+  const bool ring = first == 0x25CB;
+  const bool square = first == 0x25A0;
+  if (first == 0x2022 || ring || square) {
+    const int side = std::max(3, sized.cellPx * (ring ? 4 : 3) / 10);
+    const int hole = ring ? side - 2 * std::max(1, side / 8) : 0;
+    const int left = cellLeft + (sized.cellPx - side) / 2;
+    const int top = cellTop + (sized.cellPx - side) / 2;
+    for (int row = 0; row < side; ++row) {
+      for (int col = 0; col < side; ++col) {
+        const int dx = 2 * col + 1 - side, dy = 2 * row + 1 - side;  // in half pixels from the centre
+        const int distance = dx * dx + dy * dy;
+        if (square || (distance <= side * side && distance >= hole * hole)) {
+          renderer.drawPixel(left + col, top + row, black);
+        }
+      }
+    }
+    return;
+  }
+  // Two digits may stand a little over the cell. A longer number is scaled down to about that width.
+  const int maxWidth = sized.cellPx * 5 / 4;
+  int width = sized.at(renderer.getRenderAdvanceX(fontId, text, EpdFontFamily::REGULAR));
+  int scale = sized.scale;
+  if (strlen(text) > 2 && width > maxWidth) {
+    scale = scale * maxWidth / width;
+    width = maxWidth;
+  }
+  const auto at = [scale](const int v) { return (v * scale + 128) / 256; };
+  const int ascender = at(renderer.getFontAscenderSize(fontId));
+  int y = cellTop + sized.baselineInCell - ascender;
+  GlyphInk ink;
+  if (measureGlyphInk(renderer, fontId, first, EpdFontFamily::REGULAR, &ink) && ink.height > 0) {
+    y = cellTop + (sized.cellPx - at(ink.height)) / 2 + at(ink.top) - ascender;
+  }
+  renderer.drawTextScaled(fontId, cellLeft + (sized.cellPx - width) / 2, y, text, static_cast<uint16_t>(scale), black,
+                          EpdFontFamily::REGULAR);
 }
 
 // Returns the cell size it drew with, so a caller needing the same geometry (ruby) reuses it
@@ -153,6 +195,11 @@ int drawGlyphs(GfxRenderer& renderer, const VerticalPage& page, int fontId, int 
       dy = cellTop + sized.baselineInCell - sized.ascender;
     }
 
+    if (g.renderKind == VerticalGlyph::ListMarker) {
+      drawListMarker(renderer, gFont, page.glyphText(g), dx, cellTop, sized, black);
+      continue;
+    }
+
     if (g.renderKind == VerticalGlyph::RotatedRun) {
       renderer.drawTextRotated90CCWScaled(gFont, dx, dy, page.glyphText(g), sized.scale, black,
                                           static_cast<EpdFontFamily::Style>(g.style));
@@ -175,12 +222,6 @@ int drawGlyphs(GfxRenderer& renderer, const VerticalPage& page, int fontId, int 
       if (g.lineHeadFlush) dy -= sized.cellPx / 2;
       renderer.drawCharVerticalRotatedInCell(gFont, dx, dy, sized.cellPx, g.codepoint, shiftType, black,
                                              static_cast<EpdFontFamily::Style>(g.style), nullptr, nullptr, sized.scale);
-      continue;
-    }
-
-    if (g.renderKind == VerticalGlyph::SmallKanaCorner) {
-      renderer.drawCharVerticalCornerTopRight(gFont, dx, dy, cellPx, g.codepoint, black,
-                                              static_cast<EpdFontFamily::Style>(g.style));
       continue;
     }
 
@@ -233,12 +274,12 @@ int drawGlyphs(GfxRenderer& renderer, const VerticalPage& page, int fontId, int 
 
 }  // namespace
 
-void VerticalTextBlock::render(GfxRenderer& renderer, int fontId, int offsetX, int offsetY, bool black) const {
-  drawGlyphs(renderer, page_, fontId, offsetX, offsetY, black);
+int VerticalTextBlock::render(GfxRenderer& renderer, int fontId, int offsetX, int offsetY, bool black) const {
+  return drawGlyphs(renderer, page_, fontId, offsetX, offsetY, black);
 }
 
-void VerticalTextBlock::render(GfxRenderer& renderer, int fontId, int rubyFontId, int offsetX, int offsetY,
-                               bool black) const {
+int VerticalTextBlock::render(GfxRenderer& renderer, int fontId, int rubyFontId, int offsetX, int offsetY,
+                              bool black) const {
   const int cellPxLocal = drawGlyphs(renderer, page_, fontId, offsetX, offsetY, black);
 
   // JLREQ 3.3.2: ruby is set solid, so one ruby character's body is the ruby share of an EM
@@ -286,7 +327,7 @@ void VerticalTextBlock::render(GfxRenderer& renderer, int fontId, int rubyFontId
     if (gi < segmentEnd) continue;  // set with the group that starts before it
     const VerticalGlyph& g = page_.glyphs[gi];
     if (VerticalParsedText::isImageMarker(g.codepoint) || g.renderKind == VerticalGlyph::RotatedRun ||
-        g.renderKind == VerticalGlyph::UprightRun) {
+        g.renderKind == VerticalGlyph::UprightRun || g.renderKind == VerticalGlyph::ListMarker) {
       continue;
     }
 
@@ -476,11 +517,20 @@ void VerticalTextBlock::render(GfxRenderer& renderer, int fontId, int rubyFontId
       ri += charLen;
     }
   }
+  return cellPxLocal;
 }
 
 bool VerticalTextBlock::hasImages() const {
   return std::any_of(page_.glyphs.begin(), page_.glyphs.end(),
                      [](const VerticalGlyph& g) { return VerticalParsedText::isImageMarker(g.codepoint); });
+}
+
+void VerticalTextBlock::renderGuidelines(const GfxRenderer& renderer, const int cellPx, const int offsetX,
+                                         const int offsetY, const int characterSpacingPx) const {
+  const VerticalGuidelines lines(page_, cellPx, characterSpacingPx);
+  for (size_t column = 0; column < VerticalGuidelines::MAX_COLUMNS; ++column) {
+    if (lines.has(column)) renderer.fillRect(offsetX + lines.lineX(column), offsetY, 1, lines.heightPx, true);
+  }
 }
 
 void VerticalTextBlock::renderImages(GfxRenderer& renderer, const int offsetX, const int offsetY) const {

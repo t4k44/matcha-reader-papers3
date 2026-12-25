@@ -17,14 +17,20 @@
 #include "ReaderUtils.h"
 #include "activities/ActivityManager.h"
 #include "util/BookProgress.h"
-#include "util/BookmarkFile.h"
 #include "util/SyncedPosition.h"
 
 // Page bookmarks reuse BookmarkEntry: spine index 0, chapter page count = book page count,
 // chapter progress = the bookmarked page.
 namespace {
-bool isPageBookmark(const BookmarkEntry& b, const uint32_t pageCount, const uint32_t page) {
-  return b.computedSpineIndex == 0 && b.computedChapterPageCount == pageCount && b.computedChapterProgress == page;
+struct BookPage {
+  uint32_t pageCount;
+  uint32_t page;
+};
+
+bool isPageBookmark(const void* ctx, const BookmarkEntry& b) {
+  const auto* at = static_cast<const BookPage*>(ctx);
+  return b.computedSpineIndex == 0 && b.computedChapterPageCount == at->pageCount &&
+         b.computedChapterProgress == at->page;
 }
 }  // namespace
 
@@ -35,54 +41,70 @@ std::string PagedReaderActivity::bookmarkSummary() const {
 }
 
 void PagedReaderActivity::loadCachedBookmarks() {
-  cachedBookmarks.clear();
-  if (hasBook()) BookmarkFile::load(positionKey(), cachedBookmarks);
-  updateBookmarkFlag();
-}
-
-void PagedReaderActivity::updateBookmarkFlag() {
-  const uint32_t count = hasBook() ? pageCount() : 0;
-  currentPageBookmarked = std::any_of(cachedBookmarks.begin(), cachedBookmarks.end(),
-                                      [&](const BookmarkEntry& b) { return isPageBookmark(b, count, currentPage); });
+  if (hasBook()) {
+    bookmarks.load(positionKey());
+  } else {
+    bookmarks.clear();
+  }
 }
 
 void PagedReaderActivity::toggleBookmark() {
   if (!hasBook()) return;
   const uint32_t count = pageCount();
   if (count == 0) return;
+  // These readers show no mark on the page: the toggle follows the file.
+  if (!bookmarks.readyToChange(positionKey(), nullptr)) {
+    bookmarks.showMessage();
+    return;
+  }
 
-  const size_t countBefore = cachedBookmarks.size();
-  cachedBookmarks.erase(std::remove_if(cachedBookmarks.begin(), cachedBookmarks.end(),
-                                       [&](const BookmarkEntry& b) { return isPageBookmark(b, count, currentPage); }),
-                        cachedBookmarks.end());
-  if (cachedBookmarks.size() != countBefore) {
-    bookmarkRemoved = true;
-    currentPageBookmarked = false;
-  } else {
+  const BookPage at{count, currentPage};
+  if (!bookmarks.removeMatching({&at, &isPageBookmark})) {
     BookmarkEntry entry;
     entry.percentage = static_cast<float>(currentPage) / static_cast<float>(count);
     entry.summary = bookmarkSummary();
     entry.computedSpineIndex = 0;
     entry.computedChapterPageCount = static_cast<uint16_t>(std::min<uint32_t>(count, 0xFFFF));
     entry.computedChapterProgress = static_cast<uint16_t>(std::min<uint32_t>(currentPage, 0xFFFF));
-    cachedBookmarks.insert(cachedBookmarks.begin(), entry);
-    bookmarkRemoved = false;
-    currentPageBookmarked = true;
+    bookmarks.add(entry);
   }
 
-  if (!BookmarkFile::save(positionKey(), cachedBookmarks)) {
+  if (!bookmarks.save(positionKey(), {&at, &isPageBookmark})) {
     LOG_ERR("PRA", "Failed to save bookmarks for: %s", positionKey().c_str());
   }
-  showBookmarkMessage = true;
-  bookmarkMessageTime = millis();
+  bookmarks.showMessage();
 }
 
-bool PagedReaderActivity::expireBookmarkMessage() {
-  if (!showBookmarkMessage || millis() - bookmarkMessageTime < ReaderUtils::BOOKMARK_MESSAGE_DURATION_MS) {
-    return false;
+bool PagedReaderActivity::pageTurn(const bool forward) {
+  if (!hasBook()) return false;
+  if (isAtEndOfBook()) {
+    if (forward) return false;
+    onReturnFromEndOfBook();
+    requestUpdate();
+    return true;
   }
-  showBookmarkMessage = false;
+  return stepPage(forward);
+}
+
+bool PagedReaderActivity::stepPage(const bool forward) {
+  if (!forward && currentPage == 0) return false;
+  currentPage += forward ? 1 : -1;
+  requestUpdate();
   return true;
+}
+
+bool PagedReaderActivity::skipPages(const int amount) {
+  if (!hasBook()) return false;
+  if (isAtEndOfBook()) return pageTurn(amount > 0);
+  const uint32_t before = currentPage;
+  const uint32_t count = pageCount();
+  // Past the last page: the end-of-book screen, as a single turn from the last page.
+  const uint32_t target =
+      amount > 0 ? std::min(before + SKIP_PAGE_COUNT, count) : before - std::min(before, SKIP_PAGE_COUNT);
+  if (target >= count) stopAutoPageTurn();
+  goToPage(target);
+  requestUpdate();
+  return target != before;
 }
 
 void PagedReaderActivity::jumpToPercent(const int percent) {
@@ -96,8 +118,8 @@ void PagedReaderActivity::launchPercentJump() {
   const uint32_t count = hasBook() ? pageCount() : 0;
   if (count == 0) return;
   const int initialPercent = static_cast<int>((currentPage + 1) * 100 / count);
-  startActivityForResult(std::make_unique<EpubReaderPercentSelectionActivity>(renderer, mappedInput, initialPercent,
-                                                                              /*scrubOnEnter=*/true),
+  startActivityForResult(makeUniqueNoThrow<EpubReaderPercentSelectionActivity>(renderer, mappedInput, initialPercent,
+                                                                               /*scrubOnEnter=*/true),
                          [this, initialPercent](const ActivityResult& result) {
                            // The picker opens at the end of the visible page, which maps to the next page.
                            const int percent =
@@ -117,9 +139,9 @@ bool PagedReaderActivity::handlePagedMenuAction(const EpubReaderMenuActivity::Me
         launchPercentJump();
         return true;
       }
+      auto source = makeUniqueNoThrow<PageChapterSource>(std::move(list), currentPage);
       startActivityForResult(
-          std::make_unique<ChapterListActivity>(renderer, mappedInput,
-                                                std::make_unique<PageChapterSource>(std::move(list), currentPage)),
+          source ? makeUniqueNoThrow<ChapterListActivity>(renderer, mappedInput, std::move(source)) : nullptr,
           [this](const ActivityResult& result) {
             if (!result.isCancelled && hasBook()) {
               const uint32_t target = std::get<PageResult>(result.data).page;
@@ -138,14 +160,15 @@ bool PagedReaderActivity::handlePagedMenuAction(const EpubReaderMenuActivity::Me
       return true;
     case MenuAction::BOOKMARKS:
       if (!hasBook()) return true;
-      startActivityForResult(std::make_unique<MangaBookmarksActivity>(renderer, mappedInput, positionKey(), chapters()),
-                             [this](const ActivityResult& result) {
-                               if (!result.isCancelled && hasBook()) {
-                                 const uint32_t target = std::get<PageResult>(result.data).page;
-                                 if (target < pageCount()) goToPage(target);
-                               }
-                               requestUpdate();
-                             });
+      startActivityForResult(
+          makeUniqueNoThrow<MangaBookmarksActivity>(renderer, mappedInput, positionKey(), chapters()),
+          [this](const ActivityResult& result) {
+            if (!result.isCancelled && hasBook()) {
+              const uint32_t target = std::get<PageResult>(result.data).page;
+              if (target < pageCount()) goToPage(target);
+            }
+            requestUpdate();
+          });
       return true;
     case MenuAction::SCREENSHOT:
       pendingScreenshot = true;
@@ -158,6 +181,21 @@ bool PagedReaderActivity::handlePagedMenuAction(const EpubReaderMenuActivity::Me
       return false;
   }
 }
+
+#if FREEINK_CAP_TOUCH
+bool PagedReaderActivity::onTapZoneAction(const tap_zones::Action action) {
+  using MenuAction = EpubReaderMenuActivity::MenuAction;
+  switch (action) {
+    case tap_zones::Action::Bookmarks:
+      return handlePagedMenuAction(MenuAction::BOOKMARKS);
+    case tap_zones::Action::ToggleBookmark:
+      return handlePagedMenuAction(MenuAction::TOGGLE_BOOKMARK);
+    default:
+      // Text Settings has nothing to change here: the pages are pictures.
+      return ReaderActivity::onTapZoneAction(action);
+  }
+}
+#endif
 
 bool PagedReaderActivity::handleMenuInput(const bool touchMenu) {
   if (!ignoreNextConfirmRelease && ReaderUtils::confirmHoldStartsSync(mappedInput)) {

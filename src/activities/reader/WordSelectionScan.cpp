@@ -17,6 +17,7 @@
 
 #include "Epub/Kinsoku.h"
 #include "Epub/Page.h"
+#include "LookupTail.h"
 #include "VerticalClipCells.h"
 #include "util/CjkScript.h"
 
@@ -211,9 +212,47 @@ uint16_t WordSelectionScan::keepRuby(const std::string& ruby) {
   return static_cast<uint16_t>(rubies_.size() - 1);
 }
 
+void WordSelectionScan::keepSideways(const std::string& text, const uint32_t paragraph) {
+  // Only a saved sentence needs these: without memory it goes without them, and the scan is still complete.
+  const size_t words = sidewaysWords_.size() < sidewaysWords_.capacity() ? 0 : sidewaysWords_.capacity() * 2 + 8;
+  const size_t length = sidewaysText_.size() + text.size();
+  const size_t chars = length <= sidewaysText_.capacity() ? 0 : length * 2;
+  if ((words && !fitsWithMargin(words * sizeof(SidewaysWord))) || (chars && !fitsWithMargin(chars))) return;
+  if (words) sidewaysWords_.reserve(words);
+  if (chars) sidewaysText_.reserve(chars);
+  sidewaysWords_.push_back({static_cast<uint32_t>(allGlyphs.size()), paragraph,
+                            static_cast<uint32_t>(sidewaysText_.size()), static_cast<uint32_t>(text.size())});
+  sidewaysText_ += text;
+}
+
+void WordSelectionScan::appendPageText(const size_t from, const size_t to, const uint32_t paragraph, const bool atEnds,
+                                       std::string& out) const {
+  auto word = std::lower_bound(sidewaysWords_.begin(), sidewaysWords_.end(), from + (atEnds ? 0 : 1),
+                               [](const SidewaysWord& w, const size_t at) { return w.at < at; });
+  bool afterWord = false;
+  for (size_t i = from; i <= to; i++) {
+    for (; word != sidewaysWords_.end() && word->at == i && (atEnds || i < to); ++word) {
+      if (word->paragraph != paragraph) continue;
+      lookuptail::appendWord(std::string_view(sidewaysText_).substr(word->offset, word->length), out);
+      afterWord = true;
+    }
+    if (i == to) break;
+    std::string cell;
+    encodeUtf8(allGlyphs[i].codepoint, cell);
+    if (afterWord) {
+      lookuptail::appendWord(cell, out);
+    } else {
+      out += cell;
+    }
+    afterWord = false;
+  }
+}
+
 void WordSelectionScan::reset() {
   allGlyphs.clear();
   rubies_.clear();
+  sidewaysWords_.clear();
+  sidewaysText_.clear();
   selectableGlyphs.clear();
   selectToAllIdx.clear();
   // Chinese and Cantonese both segment whole runs; Japanese keeps the deinflecting greedy scan.
@@ -227,6 +266,7 @@ void WordSelectionScan::reset() {
   scanTruncated = false;
   restoredCursorIndex = kNoRestoredCursor;
   contextStart = 0;
+  endsMidWord = false;
 }
 
 void WordSelectionScan::restartStepScan() {
@@ -247,18 +287,25 @@ void WordSelectionScan::restartStepScan() {
 
 void WordSelectionScan::initFromVerticalPage(const VerticalPage& page, const int cellPx) {
   reset();
-  reserveGlyphsSafe(allGlyphs, page.glyphs.size());
+  // An upright run is a pair of characters (21, !?) in one cell.
+  const auto pairs = std::count_if(page.glyphs.begin(), page.glyphs.end(),
+                                   [](const VerticalGlyph& g) { return g.renderKind == VerticalGlyph::UprightRun; });
+  reserveGlyphsSafe(allGlyphs, page.glyphs.size() + static_cast<size_t>(pairs));
   std::vector<int> columnX;
   verticalColumnXs(page, columnX);
   for (size_t i = 0; i < page.glyphs.size(); i++) {
     const auto& g = page.glyphs[i];
     const bool run = g.renderKind == VerticalGlyph::RotatedRun || g.renderKind == VerticalGlyph::UprightRun;
-    // A number set as one upright or sideways run (21, 1582, 5km) is split back into its characters,
-    // all in the run's cell, so it reads as digits plus counter. Other runs are not lookup text.
+    // An upright run (21, !?) and a sideways number (1582, 5km) are split back into their characters,
+    // all in the run's cell, so they read as in the book. Other sideways runs are not lookup text.
     const std::string& runText = page.glyphTextStr(g);
-    const bool numberRun = run && !runText.empty() && isDigitCp(decodeFirst(runText));
-    if (g.renderKind == VerticalGlyph::RotatedRun && !numberRun) continue;
+    if (run && runText.empty()) continue;
+    if (g.renderKind == VerticalGlyph::RotatedRun && !isDigitCp(decodeFirst(runText))) {
+      keepSideways(runText, g.paragraphIndex);
+      continue;
+    }
     if (VerticalParsedText::isImageMarker(g.codepoint)) continue;  // an inline image, not text
+    if (g.renderKind == VerticalGlyph::ListMarker) continue;
     const int x = g.column < columnX.size() && columnX[g.column] >= 0 ? columnX[g.column] : g.x;
     const int y = std::max(0, verticalCellTop(page, i, cellPx));
     GlyphRef ref{static_cast<uint16_t>(x), static_cast<uint16_t>(y), g.column, g.row, g.codepoint, g.paragraphIndex, 0};
@@ -270,7 +317,7 @@ void WordSelectionScan::initFromVerticalPage(const VerticalPage& page, const int
       ref.ruby = kRubyCovered;  // a group glyph whose share of the reading is empty (百 of 百舌鳥/もず)
     }
     bool pushed = true;
-    if (numberRun) {
+    if (run) {
       // A sideways run spans down to the next cell in its column; its characters are spread over
       // that extent so the highlight and the touch targets cover the whole run. An upright run
       // stays in one cell.
@@ -386,9 +433,14 @@ void WordSelectionScan::measurePage(const Page& page, const GfxRenderer& rendere
         // left out: it only exists between Latin letters, which are never a lookup target here.
         char utf8[5] = {};
         memcpy(utf8, text + b, seqLen);
-        const int advance = placed ? renderer.getRenderAdvanceX(placements[wi].fontId, utf8, block.wordStyle(wi)) +
-                                         block.getBlockStyle().letterSpacing
-                                   : 0;
+        int advance = 0;
+        if (placed) {
+          const auto& placement = placements[wi];
+          advance = block.getBlockStyle().letterSpacing +
+                    (placement.scale == TextBlock::WORD_SCALE_ONE
+                         ? renderer.getRenderAdvanceX(placement.fontId, utf8, block.wordStyle(wi))
+                         : renderer.getTextWidthScaled(placement.fontId, utf8, placement.scale, block.wordStyle(wi)));
+        }
         boxes[at++] = {static_cast<uint16_t>(std::max(0, penX)),
                        static_cast<uint16_t>(placed ? std::max<int>(0, placements[wi].y) : 0),
                        static_cast<uint8_t>(std::clamp(advance, 0, 255))};
@@ -409,9 +461,6 @@ void WordSelectionScan::initFromPage(const Page& page, const LineGeometry* geome
   // Horizontal mode: flatten the page's lines into one continuous character
   // stream (single paragraph). Latin words keep their separating spaces; CJK
   // runs are concatenated directly so dictionary lookups see contiguous text.
-  auto isAsciiWord = [](unsigned char c) {
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
-  };
   uint32_t lastCp = 0;
   bool oom = false;
   bool joinToPrevious = false;  // previous line ended on a layout hyphen; see below
@@ -458,8 +507,8 @@ void WordSelectionScan::initFromPage(const Page& page, const LineGeometry* geome
       if (joinHyphen) word.remove_suffix(1);
       // Insert a separating space only between two ASCII-word boundaries -- unless the previous
       // line ended mid-word, where a space is exactly what must not appear.
-      if (!joinToPrevious && lastCp && isAsciiWord(static_cast<unsigned char>(lastCp)) &&
-          isAsciiWord(static_cast<unsigned char>(word[0]))) {
+      if (!joinToPrevious && lastCp && lookuptail::isAsciiWord(static_cast<unsigned char>(lastCp)) &&
+          lookuptail::isAsciiWord(static_cast<unsigned char>(word[0]))) {
         if (!pushGlyphSafe(allGlyphs, GlyphRef{0, 0, column, 0, ' ', 0, 0, 0})) {
           oom = true;
           break;
@@ -500,6 +549,7 @@ void WordSelectionScan::initFromPage(const Page& page, const LineGeometry* geome
     if (!lineHadWord) joinToPrevious = false;
   }
   scanTruncated = oom;
+  endsMidWord = joinToPrevious && !oom;
   // No upfront reserve for selectableGlyphs: only ~5% of positions become selectable, so
   // reserving allGlyphs.size() entries pinned ~15KB for a dense page across the whole lookup
   // lifetime -- exactly the margin the font decompressor needed while rendering definitions
@@ -653,7 +703,7 @@ namespace {
 // the tate-chu-yoko NUL truncation, where a match claimed the cells of the word after an upright
 // "!?" run: the word stayed unselectable on that page for good, since nothing re-examined a
 // cache that looked valid. Rebuilding costs one rescan (~300 ms, once per page).
-constexpr uint32_t WLSCAN_MULTI_MAGIC = 0x424D4C57;  // "WLMB": bumped whenever segmentation changes
+constexpr uint32_t WLSCAN_MULTI_MAGIC = 0x434D4C57;  // "WLMC": bumped whenever segmentation changes
 #ifdef BOARD_HAS_PSRAM
 // Paging back past a few pages finds them still cached. The carry buffer (over 4 KB) is in PSRAM.
 constexpr uint16_t WLSCAN_MAX_PAGES = 32;
@@ -995,11 +1045,7 @@ void WordSelectionScan::scanOnePosition() {
   int charCount = 0;
   for (size_t j = scanStart; j < allGlyphs.size() && charCount < kMaxLookupChars; j++) {
     if (allGlyphs[j].paragraphIndex != paraIdx) break;
-    // A tate-chu-yoko run is ONE glyph carrying codepoint 0 (its text lives in the run string,
-    // see VerticalParsedText). Encoding it writes a NUL, which truncates the C string the
-    // dictionary is given while the window kept counting -- the match then claimed cells past
-    // the punctuation and swallowed the word after it (受験 behind a 「!?」 run). It is a word
-    // boundary in any case: no entry spans it.
+    // A NUL would cut the C string the dictionary is given while the window kept counting.
     if (allGlyphs[j].codepoint == 0) break;
     encodeUtf8(allGlyphs[j].codepoint, text);
     charCount++;
@@ -1026,30 +1072,14 @@ void WordSelectionScan::scanOnePosition() {
   // っ-start positions accept exact entries only (see the small-kana skip above): a deinflected
   // hit there is a conjugation fragment (って→う), not the quotative って.
   if (sokuonTeStart && hasMatch && result.deinflected) hasMatch = false;
-  // After digits the counter is one unit with the number even where the dictionary stops short of
-  // it or lacks it: 3日目, 5万円, 5km. Japanese only: Chinese reads 3名 by its own dictionary.
-  if (digitGlyphs > 0 && std::strcmp(DictIndex::languageFolder(), "jp") == 0) {
-    const size_t counterBytes = CounterReading::matchCounter(text);
-    // A name that runs past the counter (日後 of 5日後) gives way to it.
-    const bool nameRunsOn =
-        hasMatch && result.entry.sourceDict == DictIndex::DICT_NAMES && result.matchLength > counterBytes;
-    if (counterBytes > 0 && (!hasMatch || counterBytes > result.matchLength || nameRunsOn)) {
+  // A number and its counter are one word, also where the dictionary stops short of it or lacks it:
+  // 3日目, 5万円, 5km, 八歳. Japanese only: Chinese reads 3名 by its own dictionary.
+  if (std::strcmp(DictIndex::languageFolder(), "jp") == 0) {
+    const CounterReading::CounterSpan counter = CounterReading::counterSpan(text, digitGlyphs > 0);
+    if (counter.winsOver(hasMatch ? result.matchLength : 0)) {
       hasMatch = true;
-      result.matchLength = counterBytes;
-      result.deinflected = false;
-    }
-  } else if (digitGlyphs == 0 && std::strcmp(DictIndex::languageFolder(), "jp") == 0) {
-    // A kanji number with a counter (八歳, 二十人) likewise, unless the dictionary has the whole
-    // word (十分, 一人, 一番).
-    const size_t numberBytes = CounterReading::kanjiNumberLength(text);
-    const size_t counterBytes =
-        numberBytes > 0 ? CounterReading::matchCounter(std::string_view(text).substr(numberBytes)) : 0;
-    uint64_t number = 0;
-    if (counterBytes > 0 && numberBytes + counterBytes > (hasMatch ? result.matchLength : 0) &&
-        CounterReading::parseNumber(std::string_view(text).substr(0, numberBytes), number)) {
-      hasMatch = true;
-      result.matchLength = numberBytes + counterBytes;
-      result.deinflected = false;
+      result = WordLookupResult{};  // the entry of another word
+      result.matchLength = counter.bytes();
     }
   }
   // Declared out here so the push below can record the match's cell span (see GlyphRef::matchLen).

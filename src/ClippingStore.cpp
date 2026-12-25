@@ -1,5 +1,6 @@
 #include "ClippingStore.h"
 
+#include <DirListing.h>
 #include <HalStorage.h>
 #include <Logging.h>
 #include <Memory.h>
@@ -18,7 +19,9 @@
 namespace {
 constexpr uint8_t LEGACY_VERSION = 1;
 constexpr uint8_t LAYOUT_VERSION = 3;
-constexpr uint8_t VERSION = 4;
+constexpr uint8_t SYNC_VERSION = 4;
+// Adds offsetsChecked.
+constexpr uint8_t VERSION = 5;
 constexpr char CLIPPINGS_DIR[] = "/.crosspoint/clippings";
 constexpr size_t TEXT_COPY_BUFFER_SIZE = 128;
 constexpr size_t HEADER_STRING_MAX = CLIPPING_TEXT_MAX;
@@ -108,6 +111,10 @@ bool moveTreeStores(const std::string& from, const std::string& to, const MovePh
     auto& directory = stack[depth - 1];
     HalFile entry = directory.file.openNextFile();
     if (!entry) {
+      if (listingCutShort(directory.file)) {
+        LOG_ERR("CLIP", "Listing of %s cut short in folder move", directory.from.c_str());
+        if (phase != MovePhase::Rollback) return false;  // a rollback puts back what it can
+      }
       directory.file.close();
       --depth;
       continue;
@@ -176,10 +183,11 @@ void ClippingStore::unload() {
   for (auto& block : clippingBlocks) block.reset();
   clippingSize = clippingCapacity = 0;
   loaded = false;
-  bookFilePath.clear();
-  bookTitle.clear();
-  bookAuthor.clear();
-  storeFilePath.clear();
+  // Swap, not clear(): this store is static, and a kept buffer would fragment the heap.
+  std::string().swap(bookFilePath);
+  std::string().swap(bookTitle);
+  std::string().swap(bookAuthor);
+  std::string().swap(storeFilePath);
   dirty = false;
 }
 
@@ -216,15 +224,26 @@ ClippingStore::AddResult ClippingStore::addClipping(const uint16_t spineIndex, c
   copyBounded(clipping.chapterTitle, sizeof(clipping.chapterTitle), chapterTitle);
   clipping.textLength = static_cast<uint16_t>(std::min(text.size(), CLIPPING_TEXT_MAX));
 
-  clippingRef(clippingSize++) = clipping;
-  dirty = true;
-  if (!writeToFile(&text, clippingSize - 1)) {
-    --clippingSize;
+  // Counted only once it is saved: the render task may be reading the clippings meanwhile.
+  clippingRef(clippingSize) = clipping;
+  if (!writeToFile(clippingSize + 1, &text, clippingSize)) {
     dirty = true;
     return AddResult::SaveFailed;
   }
+  ++clippingSize;
   dirty = false;
   return AddResult::Added;
+}
+
+void ClippingStore::setOffsetsChecked(const size_t index, const uint32_t startOffset, const uint32_t endOffset) {
+  if (index >= clippingSize) return;
+  Clipping& clipping = clippingRef(index);
+  // A moved clipping goes to the sync server again, so other devices get the new offsets.
+  if (clipping.startOffset != startOffset || clipping.endOffset != endOffset) clipping.pendingUpload = true;
+  clipping.startOffset = startOffset;
+  clipping.endOffset = endOffset;
+  clipping.offsetsChecked = true;
+  dirty = true;
 }
 
 bool ClippingStore::removeClippingAt(const size_t index) {
@@ -316,7 +335,7 @@ bool ClippingStore::readClippingText(const Clipping& clipping, std::string& out)
 bool ClippingStore::saveToFile() {
   if (!loaded) return false;
   if (!dirty) return true;
-  if (writeToFile()) {
+  if (writeToFile(clippingSize)) {
     dirty = false;
     return true;
   }
@@ -392,11 +411,9 @@ bool ClippingStore::applyRemote(const Clipping& clipping, const std::string& tex
       LOG_ERR("CLIP", "Remote clipping exceeds local capacity");
       return false;
     }
-    clippingRef(clippingSize++) = clipping;
-    if (!writeToFile(&text, index)) {
-      --clippingSize;
-      return false;
-    }
+    clippingRef(index) = clipping;
+    if (!writeToFile(clippingSize + 1, &text, index)) return false;
+    ++clippingSize;
     return true;
   }
   if (!deleted && clippingRef(index).syncRevision == clipping.syncRevision && !clippingRef(index).pendingUpload)
@@ -408,7 +425,7 @@ bool ClippingStore::applyRemote(const Clipping& clipping, const std::string& tex
   } else {
     clippingRef(index) = clipping;
   }
-  if (writeToFile(deleted ? nullptr : &text, index)) return true;
+  if (writeToFile(clippingSize, deleted ? nullptr : &text, index)) return true;
   if (deleted) {
     for (size_t i = clippingSize; i > index; --i) clippingRef(i) = clippingRef(i - 1);
     ++clippingSize;
@@ -474,12 +491,17 @@ bool ClippingStore::readFromFile() {
       LOG_ERR("CLIP", "Clipping file truncated at layout signature, record %u: %s", i, path.c_str());
       return false;
     }
-    if (version >= VERSION &&
+    if (version >= SYNC_VERSION &&
         (!serialization::tryReadPod(f, clipping.startOffset) || !serialization::tryReadPod(f, clipping.endOffset) ||
          !serialization::tryReadPod(f, clipping.syncRevision) ||
          !serialization::tryReadPod(f, clipping.pendingUpload) ||
          f.read(reinterpret_cast<uint8_t*>(clipping.id), sizeof(clipping.id)) != sizeof(clipping.id))) {
       LOG_ERR("CLIP", "Truncated clipping sync metadata");
+      return false;
+    }
+    clipping.offsetsChecked = false;
+    if (version >= VERSION && !serialization::tryReadPod(f, clipping.offsetsChecked)) {
+      LOG_ERR("CLIP", "Clipping file truncated at offset check, record %u: %s", i, path.c_str());
       return false;
     }
     clipping.id[sizeof(clipping.id) - 1] = '\0';
@@ -522,14 +544,15 @@ bool ClippingStore::readFromFile() {
   return true;
 }
 
-bool ClippingStore::writeToFile(const std::string* replacementText, const size_t replacementIndex) {
+bool ClippingStore::writeToFile(const size_t recordCount, const std::string* replacementText,
+                                const size_t replacementIndex) {
   if (!loaded || storeFilePath.empty() || bookTitle.size() > HEADER_STRING_MAX ||
       bookAuthor.size() > HEADER_STRING_MAX || bookFilePath.size() > HEADER_STRING_MAX ||
-      clippingSize > CLIPPING_MAX_PER_BOOK || (replacementText && replacementText->size() > CLIPPING_TEXT_MAX)) {
+      recordCount > CLIPPING_MAX_PER_BOOK || (replacementText && replacementText->size() > CLIPPING_TEXT_MAX)) {
     LOG_ERR("CLIP", "Refusing to write invalid or incompletely loaded clipping store");
     return false;
   }
-  const uint16_t count = static_cast<uint16_t>(clippingSize);
+  const uint16_t count = static_cast<uint16_t>(recordCount);
   auto newTextOffsets = makeUniqueNoThrow<uint32_t[]>(count);
   if (count && !newTextOffsets) {
     LOG_ERR("CLIP", "OOM: clipping text offsets");
@@ -588,6 +611,7 @@ bool ClippingStore::writeToFile(const std::string* replacementText, const size_t
         !serialization::tryWritePod(f, clipping.syncRevision) ||
         !serialization::tryWritePod(f, clipping.pendingUpload) ||
         f.write(reinterpret_cast<const uint8_t*>(clipping.id), sizeof(clipping.id)) != sizeof(clipping.id) ||
+        !serialization::tryWritePod(f, clipping.offsetsChecked) ||
         f.write(reinterpret_cast<const uint8_t*>(clipping.chapterTitle), sizeof(clipping.chapterTitle)) !=
             sizeof(clipping.chapterTitle)) {
       LOG_ERR("CLIP", "Failed to write clipping record %u: %s", i, storeFilePath.c_str());

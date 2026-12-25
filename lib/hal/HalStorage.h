@@ -8,6 +8,8 @@
 #include <string>
 #include <vector>
 
+#include "UsedSpaceTracker.h"
+
 class HalFile;
 
 enum class UsbDriveState : uint8_t {
@@ -38,7 +40,10 @@ class HalStorage {
   // Card capacity and used space (the first used-space call scans the FAT; the SDK caches it ~20 s).
   uint64_t sdTotalBytes();
   // False means unavailable, including a failed scan; zero can also be a valid result.
+  // Includes the bytes reported with noteWritten() since the cached scan.
   bool sdUsedBytes(uint64_t& usedBytes);
+  // Report a finished write that the cached used-space figure may not include yet.
+  void noteWritten(uint64_t bytes);
   // Read the entire file at `path` into a String. Returns empty string on failure.
   String readFile(const char* path);
   // Read up to `bufferSize-1` bytes into `buffer`, null-terminating it. Returns bytes read.
@@ -89,6 +94,7 @@ class HalStorage {
   static HalStorage instance;
 
   SemaphoreHandle_t storageMutex = nullptr;
+  UsedSpaceTracker usedSpace;
 };
 
 #define Storage HalStorage::getInstance()
@@ -133,6 +139,12 @@ class HalFile : public Print {
   void rewindDirectory();
   bool close();
   HalFile openNextFile();
+  // True once openNextFile() could not allocate the next entry's handle: the listing ended early.
+  // Read it through listingCutShort() (DirListing.h), which also builds with the simulator's HAL.
+  bool listingFailed() const;
+  // True once openNextFile() ended the listing on a card read error, which listingFailed() does not
+  // report. Read it through listingHitReadError() (DirListing.h).
+  bool listingReadError() const;
   bool isOpen() const;
   operator bool() const;
 

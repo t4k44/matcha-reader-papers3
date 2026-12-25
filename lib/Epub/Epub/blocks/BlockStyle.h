@@ -70,6 +70,7 @@ struct BlockStyle {
   // cached x positions, it is re-applied glyph by glyph when the line is drawn. Measurement
   // (ParsedText::measureWordWidth) and drawing (TextBlock::render) both hand this exact byte to
   // the renderer, which is what keeps the two from disagreeing.
+  // Once the block is laid out it includes characterSpacing: copy the two together.
   int8_t letterSpacing = 0;
   bool letterSpacingDefined = false;  // build-only, like textIndentDefined: "unstyled" vs an
                                       // explicit `letter-spacing: normal` cancelling an ancestor
@@ -112,6 +113,9 @@ struct BlockStyle {
   // heading that suppresses it must not hand that on to the body text after it.
   bool suppressHyphens = false;
   bool hyphensDefined = false;  // build-only: lets a child's `hyphens: auto` cancel an ancestor's
+
+  // No reading guideline under its lines: headings (h1-h6), and table cells, which have borders or rules.
+  bool noGuideline = false;
 
   // Set when this block was created by a <br> element. Used by startNewTextBlock to inject
   // a full line-height gap when the <br> block stays empty (section-break use case).
@@ -183,6 +187,7 @@ struct BlockStyle {
       result.marginRight = static_cast<int16_t>(child.marginRight + marginRight);
       result.paddingLeft = static_cast<int16_t>(child.paddingLeft + paddingLeft);
       result.paddingRight = static_cast<int16_t>(child.paddingRight + paddingRight);
+      result.noGuideline = child.noGuideline || noGuideline;
       if (!child.textIndentDefined && textIndentDefined) {
         result.textIndent = textIndent;
         result.textIndentDefined = true;

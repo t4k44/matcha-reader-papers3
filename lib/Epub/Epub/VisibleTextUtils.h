@@ -20,23 +20,61 @@ inline bool isNonVisibleElement(const std::string_view name) {
          equalsTag(name, "rp");
 }
 
-// One rule for the attribute-driven subtrees the layout parser leaves out of visibleTextOffset:
-// the HTML hidden attribute (ChapterHtmlSlimParser.cpp:1330) and pagebreak markers (:1962-1970).
-// Every counter that produces or consumes those offsets -- the horizontal parser, the vertical
-// extractor, the KOSync XPath resolver and the reverse streamer -- has to agree, or an anchor
-// drifts by the length of the skipped text. Attribute names are case-insensitive in HTML.
+// The subtrees left out of visibleTextOffset: the HTML hidden attribute and the page numbers of the
+// printed book. ChapterHtmlReader produces the offsets for both layouts. The KOSync XPath resolver
+// has to agree with it, or an anchor drifts by the length of the skipped text; it does not
+// know the book's CSS and counts what display: none hides. Attribute names are case-insensitive in HTML; values are
+// compared exactly.
+
+// role="doc-pagebreak" or epub:type="pagebreak".
+inline bool isPageBreakAttribute(const std::string_view name, const std::string_view value) {
+  return (equalsTag(name, "role") && value == "doc-pagebreak") ||
+         (equalsTag(name, "epub:type") && value == "pagebreak");
+}
+
 inline bool isSkippedSubtreeAttribute(const std::string_view name, const std::string_view value) {
-  // Attribute NAMES are case-insensitive in HTML; the values are compared exactly, as
-  // ChapterHtmlSlimParser does -- it produces the offsets everything else is measured against, so
-  // a laxer rule here would skip text the layout counted.
-  if (equalsTag(name, "hidden")) return true;
-  if (equalsTag(name, "role") && value == "doc-pagebreak") return true;
-  if (equalsTag(name, "epub:type") && value == "pagebreak") return true;
+  return equalsTag(name, "hidden") || isPageBreakAttribute(name, value);
+}
+
+// The same rules over an expat attribute list.
+inline bool skipsSubtree(const char* const* atts) {
+  for (int i = 0; atts && atts[i] && atts[i + 1]; i += 2) {
+    if (isSkippedSubtreeAttribute(atts[i], atts[i + 1])) return true;
+  }
   return false;
 }
 
+inline bool isPageBreak(const char* const* atts) {
+  for (int i = 0; atts && atts[i] && atts[i + 1]; i += 2) {
+    if (isPageBreakAttribute(atts[i], atts[i + 1])) return true;
+  }
+  return false;
+}
+
+// Which text counts toward a visible-text offset, for a reader that is not a ChapterHtmlReader. Takes expat's own
+// element names and attributes.
+class Scope {
+ public:
+  void enterElement(const char* name, const char* const* atts) {
+    if (equalsTag(name, "body")) insideBody = true;
+    if (insideBody && (hiddenDepth > 0 || isNonVisibleElement(name) || skipsSubtree(atts))) hiddenDepth++;
+  }
+
+  void leaveElement(const char* name) {
+    if (hiddenDepth > 0) hiddenDepth--;
+    if (equalsTag(name, "body")) insideBody = false;
+  }
+
+  bool inBody() const { return insideBody; }
+  bool counts() const { return insideBody && hiddenDepth == 0; }
+
+ private:
+  bool insideBody = false;
+  uint16_t hiddenDepth = 0;
+};
+
 // The reader's character count: every visible codepoint except whitespace. Furigana (<rt>) is
-// left out by the callers. Both parsers must apply this alike, as with the offsets above.
+// left out by the callers.
 inline bool isReadableCodepoint(const uint32_t cp) {
   return cp != ' ' && cp != '\t' && cp != '\n' && cp != '\r' && cp != 0x00A0 && cp != 0x3000;
 }

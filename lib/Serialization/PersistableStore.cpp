@@ -4,8 +4,33 @@
 #include <Logging.h>
 #include <ObfuscationUtils.h>
 
+#include <cstdint>
 #include <cstring>
 #include <limits>
+#include <string>
+
+namespace {
+// The file's size, or SIZE_MAX when it cannot be opened.
+size_t sizeOf(const char* path) {
+  HalFile file;
+  return Storage.openFileForRead("PERSIST", path, file) ? file.size() : SIZE_MAX;
+}
+
+// Whether the card read the folder that holds path, or the nearest folder above it that exists. A card
+// error makes every file look missing too. The root counts only when it lists an entry: opening it reads
+// nothing.
+bool folderAnswers(const char* path) {
+  std::string folder(path);
+  for (size_t slash = folder.find_last_of('/'); slash != std::string::npos && slash > 0;
+       slash = folder.find_last_of('/')) {
+    folder.resize(slash);
+    HalFile dir = Storage.open(folder.c_str());
+    if (dir && dir.isDirectory()) return true;
+  }
+  HalFile root = Storage.open("/");
+  return root && root.openNextFile();
+}
+}  // namespace
 
 bool PersistableStoreBase::writeDocToFile(const char* path, const JsonDocument& doc) {
   // ArduinoJson does not fail when its pool runs out of heap: it sets overflowed() and silently
@@ -32,28 +57,44 @@ bool PersistableStoreBase::writeDocToFile(const char* path, const JsonDocument& 
   return true;
 }
 
-bool PersistableStoreBase::readDocFromFile(const char* path, JsonDocument& doc) {
-  String json;
-  if (Storage.exists(path)) {
-    json = Storage.readFile(path);
-  } else {
-    // writeFile() swaps in a complete <path>.tmp by removing <path> and renaming; a stop between
-    // the two leaves only the copy.
-    const String tmp = String(path) + ".tmp";
-    if (!Storage.exists(tmp.c_str())) return false;  // Expected on first boot -- not an error.
-    LOG_INF("PERSIST", "Recovering %s from %s", path, tmp.c_str());
-    json = Storage.readFile(tmp.c_str());
+PersistableStoreBase::ReadResult PersistableStoreBase::readDoc(const char* path, JsonDocument& doc) {
+  const char* readPath = path;
+  const char* filePath = path;  // the file readFile(readPath) reads
+  String other;
+  if (!Storage.exists(path)) {
+    // writeFile() moves <path> to <path>.bak and renames a complete <path>.tmp into place. A stop
+    // between the two leaves the new copy; when only the .bak is left, readFile(path) reads it.
+    other = String(path) + ".tmp";
+    if (Storage.exists(other.c_str())) {
+      LOG_INF("PERSIST", "Recovering %s from %s", path, other.c_str());
+      readPath = filePath = other.c_str();
+    } else {
+      other = String(path) + ".bak";
+      if (!Storage.exists(other.c_str())) {
+        if (folderAnswers(path)) return ReadResult::Missing;  // Expected on first boot -- not an error.
+        LOG_ERR("PERSIST", "Cannot tell whether %s exists: its folder does not read", path);
+        return ReadResult::Unreadable;
+      }
+      filePath = other.c_str();
+    }
   }
+  const String json = Storage.readFile(readPath);
   if (json.isEmpty()) {
+    // readFile() returns nothing for an empty file, one over its size limit, low heap and a card error.
+    const size_t size = sizeOf(filePath);
     LOG_ERR("PERSIST", "Failed to read %s (empty)", path);
-    return false;
+    return size == 0 || (size != SIZE_MAX && size > READ_FILE_MAX_BYTES) ? ReadResult::Damaged : ReadResult::Unreadable;
   }
   auto error = deserializeJson(doc, json);
   if (error) {
     LOG_ERR("PERSIST", "JSON parse error in %s: %s", path, error.c_str());
-    return false;
+    // Text cut short by a card error does not parse either, but reads whole the next time.
+    if (error == DeserializationError::NoMemory || json.length() != sizeOf(filePath)) {
+      return ReadResult::Unreadable;
+    }
+    return ReadResult::Damaged;
   }
-  return true;
+  return ReadResult::Ok;
 }
 
 std::string PersistableStoreBase::extractPassword(JsonVariantConst doc, bool& needsResave) {

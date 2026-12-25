@@ -36,7 +36,7 @@ struct ReaderRenderSpec {
   // Matcha: furigana is drawn above the ascender, so a ruby-carrying line reserves extra
   // leading for it. With furigana off that room is empty, and the page reads looser than it
   // needs to -- vertical already tightens for the same reason (see the two column-gap tables
-  // in VerticalSection::streamParseAndLayout). Part of the spec because the layout changes:
+  // in VerticalSection). Part of the spec because the layout changes:
   // toggling it has to rebuild the section, not just stop drawing the annotations.
   //
   // Per-book (the reader's furigana override), so callers set it like fontId rather than
@@ -59,12 +59,22 @@ struct ReaderRenderSpec {
   // Matcha: which publisher fonts were loaded for the book (BookFonts::load), 0 for none. Set by
   // the reader like fontId; a book laid out with and without them differs.
   uint32_t bookFontsSignature = 0;
+  // Matcha: the font that supplies the Latin letters fontId lacks, 0 when it has them. Their widths
+  // are in the saved pages. Set by the reader like fontId.
+  int companionFontId = 0;
+  // Cache key of the fonts beside fontId: equal to bookFontsSignature when there is no companion.
+  constexpr uint32_t extraFontsKey() const {
+    return companionFontId == 0 ? bookFontsSignature
+                                : (bookFontsSignature ^ static_cast<uint32_t>(companionFontId)) * 16777619u;
+  }
 
   bool operator==(const ReaderRenderSpec&) const = default;
 };
 
 // Stable signature for clipping anchors. Page-local word ordinals are valid
-// only for the exact layout that produced them.
+// only for the exact layout that produced them. Only clippings without text offsets, most of them from
+// older firmware, are placed by it: a new value here takes the highlight off those already saved. That is why
+// paragraphIndentSpaces and honorBookInsets are left out.
 inline uint32_t readerRenderSpecSignature(const ReaderRenderSpec& spec) {
   uint32_t signature = 2166136261U;
   const auto mix = [&signature](const uint32_t value) {
@@ -86,7 +96,7 @@ inline uint32_t readerRenderSpecSignature(const ReaderRenderSpec& spec) {
   mix(spec.embeddedStyle);
   mix(spec.imageRendering);
   mix(spec.focusReadingEnabled);
-  if (spec.bookFontsSignature != 0) mix(spec.bookFontsSignature);
+  if (spec.extraFontsKey() != 0) mix(spec.extraFontsKey());
   if (spec.furiganaEnabled && spec.rubyScale != ruby::HALF) mix(0x10000u + spec.rubyScale);
   if (spec.furiganaEnabled && spec.generatedRubyHidden) mix(0x20000u);
   return signature == 0 ? 1 : signature;
@@ -95,7 +105,7 @@ inline uint32_t readerRenderSpecSignature(const ReaderRenderSpec& spec) {
 // The furigana byte of both section cache headers: 0 when furigana is off (its size then changes
 // nothing), else half the ruby scale: 51, 64, 77 or 89 for 40, 50, 60 or 70 %, with the top bit
 // set when generated ruby is hidden.
-inline uint8_t furiganaCacheByte(const ReaderRenderSpec& spec) {
+constexpr uint8_t furiganaCacheByte(const ReaderRenderSpec& spec) {
   if (!spec.furiganaEnabled) return 0;
   const auto half = static_cast<uint8_t>(std::max(1, spec.rubyScale >> 1));
   return spec.generatedRubyHidden ? static_cast<uint8_t>(half | 0x80) : half;

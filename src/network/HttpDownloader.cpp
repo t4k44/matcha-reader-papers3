@@ -1,6 +1,7 @@
 #include "HttpDownloader.h"
 
 #include <Arduino.h>
+#include <CardFiles.h>
 #include <Logging.h>
 #include <ResumableFetch.h>
 
@@ -228,8 +229,8 @@ HttpDownloader::DownloadError HttpDownloader::postToFile(const std::string& url,
       },
       [cancelFlag] { return cancelFlag && *cancelFlag; });
   // Close before any remove() on the same path; DESTRUCTOR_CLOSES_FILE would
-  // otherwise close only after the remove.
-  if (file.isOpen()) file.close();
+  // otherwise close only after the remove. close() also writes the final size.
+  if (file.isOpen() && !file.close()) writeFailed = true;
 
   DownloadError result = OK;
   if (http.aborted()) {
@@ -250,11 +251,12 @@ HttpDownloader::DownloadError HttpDownloader::postToFile(const std::string& url,
     Storage.remove(partPath.c_str());
     return result;
   }
-  if (!Storage.replaceFile(partPath.c_str(), destPath.c_str())) {
+  if (!cardfiles::replaceFile(partPath, destPath)) {
     LOG_ERR("HTTP", "Failed to move download into place: %s", destPath.c_str());
     Storage.remove(partPath.c_str());
     return FILE_ERROR;
   }
+  Storage.noteWritten(downloaded);
   LOG_DBG("HTTP", "Downloaded %zu bytes", downloaded);
   return OK;
 }
@@ -263,7 +265,8 @@ HttpDownloader::DownloadError HttpDownloader::downloadToFile(const std::string& 
                                                              ProgressCallback progress, const bool* cancelFlag,
                                                              const std::string& username, const std::string& password,
                                                              const std::vector<Header>& headers,
-                                                             bool downgradeRedirectsToHttp) {
+                                                             bool downgradeRedirectsToHttp,
+                                                             const BodyObserver* observer) {
   LOG_DBG("HTTP", "Downloading: %s -> %s", url.c_str(), destPath.c_str());
 
   // Stage in <dest>.part: a failed or cancelled download never replaces an
@@ -280,20 +283,31 @@ HttpDownloader::DownloadError HttpDownloader::downloadToFile(const std::string& 
   // alive while its body reaches the sink, so read Content-Disposition there.
   g_lastContentDisposition.clear();
   freeink::SecureHttpClient* client = nullptr;
+  // One reference per lambda keeps each closure inside std::function's inline buffer (no heap block).
+  struct SinkState {
+    HalFile& file;
+    freeink::SecureHttpClient*& client;
+    const std::string& partPath;
+    const BodyObserver* observer;
+  } state{file, client, partPath, observer};
   freeink::FetchSink sink;
-  sink.write = [&file, &client](const uint8_t* data, size_t len) {
-    if (client) {
-      std::string value = client->getCombinedHeader("content-disposition");
+  sink.write = [&state](const uint8_t* data, size_t len) {
+    if (state.client) {
+      std::string value = state.client->getCombinedHeader("content-disposition");
       // A resumed 206 may omit it; a 200 restart replaces the discarded response.
-      if (!value.empty() || client->getStatus() != 206) g_lastContentDisposition = std::move(value);
-      client = nullptr;
+      if (!value.empty() || state.client->getStatus() != 206) g_lastContentDisposition = std::move(value);
+      state.client = nullptr;
     }
-    return file.write(data, len) == len;
+    if (state.file.write(data, len) != len) return false;
+    if (state.observer && state.observer->onData) state.observer->onData(state.observer->context, data, len);
+    return true;
   };
   // Reopening for write truncates: the server restarted the body from byte 0.
-  sink.rewind = [&file, &partPath] {
-    file.close();
-    return Storage.openFileForWrite("HTTP", partPath.c_str(), file);
+  sink.rewind = [&state] {
+    state.file.close();
+    if (!Storage.openFileForWrite("HTTP", state.partPath.c_str(), state.file)) return false;
+    if (state.observer && state.observer->onRestart) state.observer->onRestart(state.observer->context);
+    return true;
   };
   sink.progress = progress;
 
@@ -302,22 +316,28 @@ HttpDownloader::DownloadError HttpDownloader::downloadToFile(const std::string& 
       runGetSecure(url, username, password, headers, sink, cancelFlag, &downloaded, downgradeRedirectsToHttp, &client);
   // Close before any remove() on the same path; DESTRUCTOR_CLOSES_FILE would
   // otherwise close only after the remove. A failed rewind leaves no open handle.
-  if (file.isOpen()) file.close();
+  const bool closed = !file.isOpen() || file.close();  // writes the final size
 
   if (result != OK) {
     Storage.remove(partPath.c_str());
     return result;
+  }
+  if (!closed) {
+    LOG_ERR("HTTP", "Failed to finish %s", partPath.c_str());
+    Storage.remove(partPath.c_str());
+    return FILE_ERROR;
   }
   if (downloaded == 0) {
     LOG_ERR("HTTP", "no data received");
     Storage.remove(partPath.c_str());
     return HTTP_ERROR;
   }
-  if (!Storage.replaceFile(partPath.c_str(), destPath.c_str())) {
+  if (!cardfiles::replaceFile(partPath, destPath)) {
     LOG_ERR("HTTP", "Failed to move download into place: %s", destPath.c_str());
     Storage.remove(partPath.c_str());
     return FILE_ERROR;
   }
+  Storage.noteWritten(downloaded);
   LOG_DBG("HTTP", "Downloaded %zu bytes", downloaded);
   return OK;
 }

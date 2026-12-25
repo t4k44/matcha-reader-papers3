@@ -9,9 +9,9 @@
 #include <WiFi.h>
 
 #include "MappedInputManager.h"
-#include "SdCardFontSystem.h"
 #include "SilentRestart.h"
-#include "WifiSelectionActivity.h"
+#include "WifiStart.h"
+#include "components/HomeTabBar.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "util/TaskWatchdog.h"
@@ -35,17 +35,24 @@ void CalibreConnectActivity::onEnter() {
   lastCompleteAt = 0;
   lastProcessedCompleteAt = 0;
   exitRequested = false;
+  failedDetail = nullptr;
 
   if (WiFi.status() != WL_CONNECTED) {
-    startActivityForResult(std::make_unique<WifiSelectionActivity>(renderer, mappedInput),
-                           [this](const ActivityResult& result) {
-                             if (!result.isCancelled) {
-                               const auto& wifi = std::get<WifiResult>(result.data);
-                               connectedIP = wifi.ip;
-                               connectedSSID = wifi.ssid;
-                             }
-                             onWifiSelectionComplete(!result.isCancelled);
-                           });
+    auto wifiScreen = wifistart::makeScreen(renderer, mappedInput, "CAL");
+    if (!wifiScreen) {
+      failedDetail = tr(STR_LOW_MEMORY_RETRY);
+      state = CalibreConnectState::ERROR;
+      requestUpdate();
+      return;
+    }
+    startActivityForResult(std::move(wifiScreen), [this](const ActivityResult& result) {
+      if (!result.isCancelled) {
+        const auto& wifi = std::get<WifiResult>(result.data);
+        connectedIP = wifi.ip;
+        connectedSSID = wifi.ssid;
+      }
+      onWifiSelectionComplete(!result.isCancelled);
+    });
   } else {
     connectedIP = WiFi.localIP().toString().c_str();
     connectedSSID = WiFi.SSID().c_str();
@@ -64,8 +71,14 @@ void CalibreConnectActivity::onExit() {
   if (WiFi.getMode() != WIFI_MODE_NULL) {
     WiFi.disconnect(false);
     delay(30);
-    silentRestart();
+    // Button boards reboot here, which drops the replacement screen; reboot into the chosen tab.
+    if (exitTab != HomeTab::Count) {
+      silentRestartToHomeTab(static_cast<int>(exitTab));
+    } else {
+      silentRestart();
+    }
   }
+  wifistart::reloadFonts(renderer);
 }
 
 void CalibreConnectActivity::onWifiSelectionComplete(const bool connected) {
@@ -91,17 +104,13 @@ void CalibreConnectActivity::startWebServer() {
   // are rebuildable — release them (again: the WiFi selection screen may have
   // repopulated them rendering a CJK SSID) so the server object doesn't abort
   // on OOM. See CrossPointWebServerActivity::startWebServer().
-  {
-    RenderLock lock;
-    LOG_DBG("CAL", "Free heap before font release: %d bytes", ESP.getFreeHeap());
-    // releaseAllResidentFonts(), not just the glyph caches: this screen renders no book text, and
-    // the resident SD families are the larger half -- a broad CJK face holds a multi-KB interval
-    // table plus its kern tables for the whole session. The web server starts with barely 30 KB
-    // free, and lwIP takes its send buffers from that same heap; the shortfall is what turns a
-    // large asset into a stalled socket. ensureLoaded() restores the fonts when text is rendered
-    // again, and the JP-fallback policy is untouched.
-    sdFontSystem.releaseAllResidentFonts(renderer);
-  }
+  LOG_DBG("CAL", "Free heap before font release: %d bytes", ESP.getFreeHeap());
+  // The fonts too, not just the glyph caches: this screen renders no book text, and
+  // the resident SD families are the larger half -- a broad CJK face holds a multi-KB interval
+  // table plus its kern tables for the whole session. The web server starts with barely 30 KB
+  // free, and lwIP takes its send buffers from that same heap; the shortfall is what turns a
+  // large asset into a stalled socket. onExit() loads the fonts again.
+  wifistart::releaseFonts(renderer);
   // Same reasoning as CrossPointWebServerActivity::startWebServer(): this screen reads no
   // dictionary, and its resident caches are several KB on a heap that is about to hand lwIP its
   // send buffers. Outside the render lock -- it touches no pixels.
@@ -111,6 +120,7 @@ void CalibreConnectActivity::startWebServer() {
 
   webServer = makeUniqueNoThrow<CrossPointWebServer>();
   if (!webServer) {
+    failedDetail = tr(STR_LOW_MEMORY_RETRY);
     LOG_ERR("CAL", "Not enough memory to start Calibre server");
     state = CalibreConnectState::ERROR;
     requestUpdate();
@@ -127,8 +137,24 @@ void CalibreConnectActivity::startWebServer() {
   }
 }
 
+bool CalibreConnectActivity::routeTabBar() {
+  // Below the File Transfer menu: the Transfer tab leads back to it, as from the server screen.
+  const auto result = HomeTabBar::routeBelowRoot(mappedInput, renderer, HomeTab::Transfer, tabFocus, exitTab);
+  if (result == HomeTabBar::Input::None) return false;
+  // A cursor move or a touch that hides the cursor redraws the bar: full repaint, since a
+  // status-only repaint does not reach it.
+  if (result != HomeTabBar::Input::Consumed || tabFocus >= 0) {
+    if (result == HomeTabBar::Input::Consumed) tabFocus = -1;
+    serverScreenVisit = 0;
+    requestUpdate();
+  }
+  return true;
+}
+
 void CalibreConnectActivity::loop() {
-  if (mappedInput.wasPressed(MappedInputManager::Button::Back)) {
+  if (routeTabBar()) return;
+  // On release, or the menu underneath gets the release and closes too.
+  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
     exitRequested = true;
   }
 
@@ -147,7 +173,7 @@ void CalibreConnectActivity::loop() {
       }
       if ((i & 0x0F) == 0x0F) {
         yield();
-        if (mappedInput.wasPressed(MappedInputManager::Button::Back)) {
+        if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
           exitRequested = true;
           break;
         }
@@ -206,11 +232,14 @@ void CalibreConnectActivity::render(RenderLock&&) {
   const auto& metrics = UITheme::getInstance().getMetrics();
   const auto pageWidth = renderer.getScreenWidth();
   const auto pageHeight = renderer.getScreenHeight();
+  // The status area ends above the bottom bar, so status repaints leave the bar alone.
+  const int contentBottom = HomeTabBar::enabled() ? HomeTabBar::top(renderer) : pageHeight;
 
   const bool statusOnly = state == CalibreConnectState::SERVER_RUNNING && serverScreenVisit == activityManager.visit();
   if (!statusOnly) {
     renderer.clearScreen();
-    GUI.drawHeader(renderer, Rect{0, metrics.topPadding, pageWidth, metrics.headerHeight}, tr(STR_CALIBRE_WIRELESS));
+    GUI.drawHeader(renderer, Rect{0, metrics.topPadding, pageWidth, metrics.headerHeight}, tr(STR_CALIBRE_WIRELESS),
+                   nullptr, HomeTabBar::showsBackButton(true));
   }
   const auto height = renderer.getLineHeight(UI_10_FONT_ID);
   const auto top = (pageHeight - height) / 2;
@@ -219,6 +248,10 @@ void CalibreConnectActivity::render(RenderLock&&) {
     renderer.drawCenteredText(UI_12_FONT_ID, top, tr(STR_CALIBRE_STARTING));
   } else if (state == CalibreConnectState::ERROR) {
     renderer.drawCenteredText(UI_12_FONT_ID, top, tr(STR_CONNECTION_FAILED), true, EpdFontFamily::BOLD);
+    if (failedDetail) {
+      renderer.drawCenteredText(UI_10_FONT_ID, top + renderer.getLineHeight(UI_12_FONT_ID) + metrics.verticalSpacing,
+                                failedDetail);
+    }
   } else if (state == CalibreConnectState::SERVER_RUNNING) {
     const int headingHeight = renderer.getTextHeight(UI_12_FONT_ID) + metrics.verticalSpacing * 2;
     const int setupY = metrics.topPadding + metrics.headerHeight + metrics.tabBarHeight + metrics.verticalSpacing * 4;
@@ -227,7 +260,7 @@ void CalibreConnectActivity::render(RenderLock&&) {
     const int statusTop = statusY + headingHeight;
     int y = statusTop;
     if (statusOnly) {
-      renderer.fillRect(0, statusTop, pageWidth, pageHeight - statusTop, false);
+      renderer.fillRect(0, statusTop, pageWidth, contentBottom - statusTop, false);
     } else {
       GUI.drawSubHeader(renderer, Rect{0, metrics.topPadding + metrics.headerHeight, pageWidth, metrics.tabBarHeight},
                         connectedSSID.c_str(), (std::string(tr(STR_IP_ADDRESS_PREFIX)) + connectedIP).c_str());
@@ -269,12 +302,17 @@ void CalibreConnectActivity::render(RenderLock&&) {
       renderer.drawText(SMALL_FONT_ID, metrics.contentSidePadding, y, msg.c_str());
     }
 
-    const auto labels = mappedInput.mapLabels(tr(STR_EXIT), "", "", "");
-    GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+    if (!HomeTabBar::enabled()) {
+      const auto labels = mappedInput.mapLabels(tr(STR_EXIT), "", "", "");
+      GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+    }
     if (statusOnly) {
-      renderer.displayWindow(0, statusTop, pageWidth, pageHeight - statusTop);
+      renderer.displayWindow(0, statusTop, pageWidth, contentBottom - statusTop);
       return;
     }
+  }
+  if (HomeTabBar::enabled()) {
+    HomeTabBar::draw(renderer, HomeTab::Transfer, tabFocus);
   }
   serverScreenVisit = state == CalibreConnectState::SERVER_RUNNING ? activityManager.visit() : 0;
   renderer.displayBuffer();

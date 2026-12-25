@@ -17,30 +17,30 @@
 #include "BookStats.h"
 #include "BookStatsDownload.h"
 #include "ReadingStatsStore.h"
+#include "test/ScopedTempDir.h"
 #include "util/DateFormat.h"
 
 namespace {
 
 // The stores write through the HalStorage stub. Each test gets its own root: ctest runs them
-// as parallel processes sharing a working directory, so a fixed root races.
+// as parallel processes, so a fixed root races.
 class StatsTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    testRoot() = std::string("sdroot_") + info->name();
-    std::filesystem::remove_all(testRoot());
+    testRoot() = tempDir_.path().string();
+    HalFileTest::reset();
     ASSERT_TRUE(std::filesystem::create_directories(testRoot() + "/system"));
     READING_STATS_STORE = ReadingStatsStore{};
   }
-  void TearDown() override {
-    std::error_code ec;
-    std::filesystem::remove_all(testRoot(), ec);  // best effort; a leftover dir fails no test
-  }
+  ScopedTempDir tempDir_;
 };
 
 // 2026-08-08 is the anchor for every fixture below.
 constexpr uint16_t Y = 2026;
 constexpr uint8_t M = 8;
+
+// What a reader does for an open in which a page was turned or a minute passed.
+bool readSession(const char* path) { return BookStats::recordOpen(path) && BookStats::recordSession(path); }
 
 }  // namespace
 
@@ -306,7 +306,7 @@ TEST_F(StatsTest, BookWithNoHistoryLoadsCleanly) {
 
 TEST_F(StatsTest, SessionsCountOpeningsNotHeartbeats) {
   const char* path = "/Japanese/test.epub";
-  ASSERT_TRUE(BookStats::recordOpen(path));
+  ASSERT_TRUE(readSession(path));
 
   BookStats b;
   ASSERT_TRUE(b.load(path));
@@ -320,23 +320,38 @@ TEST_F(StatsTest, SessionsCountOpeningsNotHeartbeats) {
   EXPECT_EQ(b.getTotalMinutes(), 15u);
   EXPECT_EQ(b.getDaysRead(), 1);
 
-  ASSERT_TRUE(BookStats::recordOpen(path));
+  ASSERT_TRUE(readSession(path));
   ASSERT_TRUE(b.load(path));
   EXPECT_EQ(b.getSessions(), 2u) << "reopening the same day counts again";
   EXPECT_EQ(b.getDaysRead(), 1);
 }
 
-// An open too short to bank a minute is still a session; it stays in the average's divisor.
+// A wake into the open book that leaves without reading: the reader calls recordOpen only.
+TEST_F(StatsTest, OpenWithoutReadingIsNotASession) {
+  const char* path = "/Japanese/wake.epub";
+  ASSERT_TRUE(BookStats::recordOpen(path));
+  EXPECT_FALSE(std::filesystem::exists(testRoot() + BookStats::filePathFor(path))) << "nothing new to write";
+  BookStats b;
+  ASSERT_TRUE(b.load(path));
+  EXPECT_EQ(b.getSessions(), 0u);
+
+  ASSERT_TRUE(BookStats::recordSession(path));
+  ASSERT_TRUE(b.load(path));
+  EXPECT_EQ(b.getSessions(), 1u);
+  EXPECT_FALSE(BookStats::recordSession(""));
+}
+
+// A session earned by a page turn with no minute banked stays in the average's divisor.
 TEST_F(StatsTest, ZeroMinuteOpenStillCounts) {
   const char* path = "/Japanese/avg.epub";
-  ASSERT_TRUE(BookStats::recordOpen(path));
+  ASSERT_TRUE(readSession(path));
   BookStats b;
   ASSERT_TRUE(b.load(path));
   b.recordMinutes(Y, M, 8, 15);
   ASSERT_TRUE(b.save());
 
-  ASSERT_TRUE(BookStats::recordOpen(path));
-  ASSERT_TRUE(BookStats::recordOpen(path));
+  ASSERT_TRUE(readSession(path));
+  ASSERT_TRUE(readSession(path));
   ASSERT_TRUE(b.load(path));
   EXPECT_EQ(b.getSessions(), 3u);
   EXPECT_EQ(b.getAverageSessionMinutes(), 5u);
@@ -358,7 +373,7 @@ TEST_F(StatsTest, BookRejectsUnsetClockAndSeparatesBooks) {
 // An older layout must reset rather than error, or the screen stays blank with no way back.
 TEST_F(StatsTest, OldFormatFileIsTreatedAsNoHistory) {
   const char* path = "/Japanese/ver.epub";
-  ASSERT_TRUE(BookStats::recordOpen(path));
+  ASSERT_TRUE(readSession(path));
 
   const std::string f = testRoot() + BookStats::filePathFor(path);
   FILE* fp = fopen(f.c_str(), "r+b");
@@ -408,7 +423,7 @@ TEST_F(StatsTest, MonthViewMarksOnlyDaysRead) {
 
 TEST_F(StatsTest, DictionaryCountersPersistAlongsideHistory) {
   const char* path = "/Japanese/count.epub";
-  ASSERT_TRUE(BookStats::recordOpen(path));
+  ASSERT_TRUE(readSession(path));
   ASSERT_TRUE(BookStats::addCounts(path, 12, 0));
   ASSERT_TRUE(BookStats::addCounts(path, 0, 1));
   ASSERT_TRUE(BookStats::addCounts(path, 3, 2));
@@ -446,7 +461,7 @@ TEST_F(StatsTest, Version2FileLoadsWithZeroCounters) {
   bytes += static_cast<char>(8);
   bytes.append(reinterpret_cast<const char*>(&minutes), 2);
 
-  BookStats::recordOpen("/Japanese/mkdir.epub");  // creates the stats folder
+  readSession("/Japanese/mkdir.epub");  // creates the stats folder
   FILE* fp = fopen(file.c_str(), "wb");
   ASSERT_NE(fp, nullptr);
   ASSERT_EQ(fwrite(bytes.data(), 1, bytes.size(), fp), bytes.size());
@@ -794,7 +809,7 @@ TEST_F(StatsTest, CompactFoldsBookDownload) {
 // A book on the card takes in its server days when loaded, keeping the larger value per day, and its
 // first open since marks it finished if the server says so.
 TEST_F(StatsTest, BookStatsTakeInDownload) {
-  BookStats::recordOpen("/books/a.epub");  // one local session, no days yet
+  readSession("/books/a.epub");  // one local session, no days yet
   {
     BookStats b;
     ASSERT_TRUE(b.load("/books/a.epub"));
@@ -815,7 +830,7 @@ TEST_F(StatsTest, BookStatsTakeInDownload) {
   ASSERT_TRUE(other.load("/books/unknown.epub", /*withServerCopy=*/true));
   EXPECT_EQ(other.getTotalMinutes(), 0u);
 
-  ASSERT_TRUE(BookStats::recordOpen("/books/a.epub"));
+  ASSERT_TRUE(readSession("/books/a.epub"));
   ASSERT_TRUE(READING_STATS_STORE.compact());
   ASSERT_TRUE(READING_STATS_STORE.loadFromFile());
   EXPECT_TRUE(READING_STATS_STORE.isFinished("/books/a.epub"));
@@ -892,7 +907,7 @@ TEST_F(StatsTest, FinishDayIsKeptAcrossReopens) {
   // Reopened the next day, after reading more and a dictionary lookup.
   ASSERT_TRUE(BookStats::addMinutes(path, Y, M, 8, 5));
   ASSERT_TRUE(BookStats::addCounts(path, 1, 0));
-  ASSERT_TRUE(BookStats::recordOpen(path));
+  ASSERT_TRUE(readSession(path));
   ASSERT_TRUE(BookStats::recordFinish(path, Y, M, 8, false, b));
   ASSERT_TRUE(b.getFinishDay(y, m, d));
   EXPECT_EQ(d, 7);
@@ -1313,8 +1328,8 @@ void putBook(const std::string& path) {
 void removeBook(const std::string& path) { std::filesystem::remove(testRoot() + path); }
 
 void openTwiceAndRead(const char* path) {
-  ASSERT_TRUE(BookStats::recordOpen(path));
-  ASSERT_TRUE(BookStats::recordOpen(path));
+  ASSERT_TRUE(readSession(path));
+  ASSERT_TRUE(readSession(path));
   ASSERT_TRUE(BookStats::addMinutes(path, Y, M, 5, 30));
 }
 }  // namespace
@@ -1343,7 +1358,7 @@ TEST_F(StatsTest, BookHistoryFollowsAMove) {
 TEST_F(StatsTest, MoveKeepsHistoryAlreadyAtTheNewPath) {
   putBook("/books/a.epub");
   openTwiceAndRead("/books/a.epub");
-  ASSERT_TRUE(BookStats::recordOpen("/read/a.epub"));
+  ASSERT_TRUE(readSession("/read/a.epub"));
   EXPECT_FALSE(BookStats::movePath("/books/a.epub", "/read/a.epub"));
   BookStats b;
   ASSERT_TRUE(b.load("/read/a.epub"));
@@ -1357,7 +1372,7 @@ TEST_F(StatsTest, MoveKeepsHistoryAlreadyAtTheNewPath) {
 TEST_F(StatsTest, HistoryFollowsABookMovedOutsideTheReader) {
   openTwiceAndRead("/books/a.epub");
   readAndFinish("/books/a.epub", 30);
-  ASSERT_TRUE(BookStats::recordOpen("/本/a.epub"));
+  ASSERT_TRUE(readSession("/本/a.epub"));
   BookStats b;
   ASSERT_TRUE(b.load("/本/a.epub"));
   EXPECT_EQ(b.getSessions(), 3u);
@@ -1371,7 +1386,7 @@ TEST_F(StatsTest, HistoryFollowsABookMovedOutsideTheReader) {
 TEST_F(StatsTest, ACopyStartsItsOwnHistory) {
   putBook("/books/a.epub");  // the original stays
   openTwiceAndRead("/books/a.epub");
-  ASSERT_TRUE(BookStats::recordOpen("/copy/a.epub"));
+  ASSERT_TRUE(readSession("/copy/a.epub"));
   BookStats b;
   ASSERT_TRUE(b.load("/copy/a.epub"));
   EXPECT_EQ(b.getSessions(), 1u);
@@ -1386,10 +1401,196 @@ TEST_F(StatsTest, TwoGoneBooksOfTheSameNameAreNotGuessed) {
   openTwiceAndRead("/two/a.epub");
   removeBook("/one/a.epub");
   removeBook("/two/a.epub");
-  ASSERT_TRUE(BookStats::recordOpen("/three/a.epub"));
+  ASSERT_TRUE(readSession("/three/a.epub"));
   BookStats b;
   ASSERT_TRUE(b.load("/three/a.epub"));
   EXPECT_EQ(b.getSessions(), 1u);
+}
+
+// --- Saves that fail or are cut off ----------------------------------------------------------
+
+namespace {
+constexpr const char* CUT_BOOK = "/Japanese/cut.epub";
+std::string historyFile(const char* path) { return testRoot() + BookStats::filePathFor(path); }
+
+uint32_t historyMinutes(const char* path) {
+  BookStats b;
+  return b.load(path) ? b.getTotalMinutes() : UINT32_MAX;
+}
+}  // namespace
+
+TEST_F(StatsTest, FailedHistoryWriteKeepsTheOldHistory) {
+  ASSERT_TRUE(BookStats::addMinutes(CUT_BOOK, Y, M, 5, 30));
+  HalFileTest::failNextWrite = true;
+  EXPECT_FALSE(BookStats::addMinutes(CUT_BOOK, Y, M, 6, 5));
+  EXPECT_EQ(historyMinutes(CUT_BOOK), 30u);
+  EXPECT_FALSE(std::filesystem::exists(historyFile(CUT_BOOK) + ".tmp"));
+}
+
+// The card can refuse the last sector on close.
+TEST_F(StatsTest, FailedHistoryCloseKeepsTheOldHistory) {
+  ASSERT_TRUE(BookStats::addMinutes(CUT_BOOK, Y, M, 5, 30));
+  BookStats b;
+  ASSERT_TRUE(b.load(CUT_BOOK));
+  b.recordMinutes(Y, M, 6, 5);
+  HalFileTest::failNextClose = true;
+  EXPECT_FALSE(b.save());
+  EXPECT_EQ(historyMinutes(CUT_BOOK), 30u);
+}
+
+TEST_F(StatsTest, FailedHistoryReplaceKeepsTheOldHistory) {
+  ASSERT_TRUE(BookStats::addMinutes(CUT_BOOK, Y, M, 5, 30));
+  HalFileTest::failNextReplace = true;
+  EXPECT_FALSE(BookStats::addMinutes(CUT_BOOK, Y, M, 6, 5));
+  EXPECT_EQ(historyMinutes(CUT_BOOK), 30u);
+}
+
+// Every length a cut-off file can have: recording goes on, with the days that are still whole.
+TEST_F(StatsTest, CutOffHistoryDoesNotStopRecording) {
+  ASSERT_TRUE(BookStats::addMinutes(CUT_BOOK, Y, M, 5, 30));
+  const std::string file = historyFile(CUT_BOOK);
+  std::filesystem::copy_file(file, testRoot() + "/whole");
+  const auto size = std::filesystem::file_size(file);
+  for (size_t length = 0; length < size; length++) {
+    std::filesystem::copy_file(testRoot() + "/whole", file, std::filesystem::copy_options::overwrite_existing);
+    std::filesystem::resize_file(file, length);
+    EXPECT_TRUE(BookStats::addMinutes(CUT_BOOK, Y, M, 6, 5)) << length;
+    EXPECT_EQ(historyMinutes(CUT_BOOK), 5u) << length;
+  }
+}
+
+TEST_F(StatsTest, HistoryWithAnImpossiblePathLengthDoesNotStopRecording) {
+  ASSERT_TRUE(BookStats::addMinutes(CUT_BOOK, Y, M, 5, 30));
+  {
+    std::fstream f(historyFile(CUT_BOOK), std::ios::binary | std::ios::in | std::ios::out);
+    f.seekp(13);
+    f.write("\xFF\xFF", 2);
+  }
+  EXPECT_TRUE(BookStats::addMinutes(CUT_BOOK, Y, M, 6, 5));
+  EXPECT_EQ(historyMinutes(CUT_BOOK), 5u);
+}
+
+// A read that fails now can work next time: the file stays as it is.
+TEST_F(StatsTest, CardErrorLeavesTheHistoryAlone) {
+  BookStats finish;
+  ASSERT_TRUE(BookStats::addMinutes(CUT_BOOK, Y, M, 5, 30));
+  ASSERT_TRUE(BookStats::recordFinish(CUT_BOOK, Y, M, 6, true, finish));
+  for (int reads = 0; reads < 6; reads++) {  // header in two parts, path, day, finish day, counts
+    HalFileTest::readsUntilFailure = reads;
+    EXPECT_FALSE(BookStats::addMinutes(CUT_BOOK, Y, M, 7, 5)) << reads;
+    EXPECT_EQ(HalFileTest::readsUntilFailure, -1) << reads << ": the read did not happen";
+    HalFileTest::readsUntilFailure = -1;
+    BookStats b;
+    ASSERT_TRUE(b.load(CUT_BOOK));
+    EXPECT_EQ(b.getTotalMinutes(), 30u) << reads;
+    uint16_t year = 0;
+    uint8_t month = 0, day = 0;
+    EXPECT_TRUE(b.getFinishDay(year, month, day)) << reads;
+  }
+}
+
+// Power lost while the finished new file took the place of the old one.
+TEST_F(StatsTest, CutOffHistoryReplaceKeepsTheNewHistory) {
+  ASSERT_TRUE(BookStats::addMinutes(CUT_BOOK, Y, M, 5, 30));
+  const std::string file = historyFile(CUT_BOOK);
+  std::filesystem::copy_file(file, testRoot() + "/before");
+  ASSERT_TRUE(BookStats::addMinutes(CUT_BOOK, Y, M, 6, 5));
+  std::filesystem::rename(file, file + ".tmp");
+  std::filesystem::rename(testRoot() + "/before", file + ".bak");
+  EXPECT_EQ(historyMinutes(CUT_BOOK), 35u);
+  ASSERT_TRUE(BookStats::addMinutes(CUT_BOOK, Y, M, 7, 1));
+  EXPECT_EQ(historyMinutes(CUT_BOOK), 36u);
+  EXPECT_FALSE(std::filesystem::exists(file + ".bak"));
+  EXPECT_FALSE(std::filesystem::exists(file + ".tmp"));
+}
+
+TEST_F(StatsTest, UnfinishedHistoryTempGivesThePreviousHistory) {
+  ASSERT_TRUE(BookStats::addMinutes(CUT_BOOK, Y, M, 5, 30));
+  const std::string file = historyFile(CUT_BOOK);
+  std::filesystem::copy_file(file, file + ".tmp");
+  std::filesystem::resize_file(file + ".tmp", std::filesystem::file_size(file) - 1);
+  EXPECT_EQ(historyMinutes(CUT_BOOK), 30u) << "a leftover beside a good file is ignored";
+  std::filesystem::rename(file, file + ".bak");
+  EXPECT_EQ(historyMinutes(CUT_BOOK), 30u);
+}
+
+TEST_F(StatsTest, RecoveredHistoryFollowsAMove) {
+  openTwiceAndRead("/books/a.epub");
+  const std::string file = historyFile("/books/a.epub");
+  std::filesystem::rename(file, file + ".tmp");
+  ASSERT_TRUE(BookStats::movePath("/books/a.epub", "/read/a.epub"));
+  EXPECT_EQ(historyMinutes("/read/a.epub"), 30u);
+}
+
+// Leftovers of a save name the same book: they are not a second book of that name.
+TEST_F(StatsTest, SaveLeftoversAreNotAMovedBook) {
+  openTwiceAndRead("/books/a.epub");
+  const std::string file = historyFile("/books/a.epub");
+  std::filesystem::copy_file(file, file + ".tmp");
+  std::filesystem::copy_file(file, file + ".bak");
+  ASSERT_TRUE(readSession("/moved/a.epub"));
+  EXPECT_EQ(historyMinutes("/moved/a.epub"), 30u);
+  // Moved back, the leftovers must not count as a history at the first path.
+  ASSERT_TRUE(BookStats::addMinutes("/moved/a.epub", Y, M, 6, 5));
+  ASSERT_TRUE(BookStats::movePath("/moved/a.epub", "/books/a.epub"));
+  EXPECT_EQ(historyMinutes("/books/a.epub"), 35u);
+}
+
+TEST_F(StatsTest, SaveLeftoversDoNotReturnAfterAMoveByTheReader) {
+  openTwiceAndRead("/books/a.epub");
+  const std::string file = historyFile("/books/a.epub");
+  std::filesystem::copy_file(file, file + ".tmp");
+  std::filesystem::copy_file(file, file + ".bak");
+  ASSERT_TRUE(BookStats::movePath("/books/a.epub", "/read/a.epub"));
+  EXPECT_EQ(historyMinutes("/books/a.epub"), 0u);
+  EXPECT_EQ(historyMinutes("/read/a.epub"), 30u);
+}
+
+// A power cut during the save, then the book was moved over USB.
+TEST_F(StatsTest, ACutOffSaveFollowsABookMovedOutsideTheReader) {
+  for (const char* left : {".tmp", ".bak", "both"}) {
+    const std::string name = std::string("/") + left + ".epub";
+    const std::string oldPath = "/books" + name;
+    const std::string newPath = "/moved" + name;
+    openTwiceAndRead(oldPath.c_str());
+    const std::string file = historyFile(oldPath.c_str());
+    if (std::string(left) == "both") {
+      std::filesystem::copy_file(file, file + ".bak");
+      std::filesystem::rename(file, file + ".tmp");
+    } else {
+      std::filesystem::rename(file, file + left);
+    }
+    ASSERT_TRUE(readSession(newPath.c_str())) << left;
+    EXPECT_EQ(historyMinutes(newPath.c_str()), 30u) << left;
+    for (const char* end : {"", ".tmp", ".bak"}) EXPECT_FALSE(std::filesystem::exists(file + end)) << left << end;
+  }
+}
+
+// An unfinished first save holds nothing: it does not make the other book of that name a guess.
+TEST_F(StatsTest, AnUnusableTempIsNotAMovedBook) {
+  putBook("/one/a.epub");
+  openTwiceAndRead("/one/a.epub");
+  openTwiceAndRead("/two/a.epub");
+  removeBook("/one/a.epub");
+  const std::string file = historyFile("/two/a.epub");
+  std::filesystem::rename(file, file + ".tmp");
+  std::filesystem::resize_file(file + ".tmp", std::filesystem::file_size(file + ".tmp") - 1);
+  ASSERT_TRUE(readSession("/moved/a.epub"));
+  EXPECT_EQ(historyMinutes("/moved/a.epub"), 30u);
+}
+
+// Without a finished temp file the previous stats come back, not an empty history.
+TEST_F(StatsTest, UnfinishedStatsTempGivesThePreviousStats) {
+  auto& s = READING_STATS_STORE;
+  s.addMinutes(Y, M, 1, 30);
+  ASSERT_TRUE(s.saveToFile());
+  const std::string bin = testRoot() + sdsystem::path("reading_stats.bin");
+  std::filesystem::copy_file(bin, bin + ".tmp");
+  std::filesystem::resize_file(bin + ".tmp", 8);
+  std::filesystem::rename(bin, bin + ".bak");
+  READING_STATS_STORE = ReadingStatsStore{};
+  ASSERT_TRUE(s.loadFromFile());
+  EXPECT_EQ(s.getTotalMinutes(), 30u);
 }
 
 TEST_F(StatsTest, BestDayIsTheDayWithTheMostMinutes) {

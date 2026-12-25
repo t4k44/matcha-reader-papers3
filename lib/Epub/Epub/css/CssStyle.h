@@ -103,8 +103,28 @@ enum class CssTextEmphasis : uint8_t {
 // font-variant(-caps): only small-caps is rendering-relevant on e-ink
 enum class CssFontVariant : uint8_t { Normal = 0, SmallCaps = 1 };
 
-// list-style-type: alphabetic/roman ordered types are approximated as Decimal
-enum class CssListStyleType : uint8_t { Disc = 0, Circle = 1, Square = 2, Decimal = 3, NoMarker = 4 };
+// list-style-type. CjkDecimal to KatakanaIroha are the Japanese and Chinese counter styles, LowerAlpha to
+// LowerGreek the letters (ListMarker tests these ranges). The vertical rule table keeps a type in 5 bits.
+enum class CssListStyleType : uint8_t {
+  Disc = 0,
+  Circle = 1,
+  Square = 2,
+  Decimal = 3,
+  NoMarker = 4,
+  CjkDecimal = 5,        // 一〇
+  CjkIdeographic = 6,    // 十, 一百零五
+  JapaneseInformal = 7,  // 十, 百五
+  JapaneseFormal = 8,    // 壱拾, 壱百伍
+  Hiragana = 9,          // あ い う
+  Katakana = 10,         // ア イ ウ
+  HiraganaIroha = 11,    // い ろ は
+  KatakanaIroha = 12,    // イ ロ ハ
+  LowerAlpha = 13,       // a b c, also lower-latin
+  UpperAlpha = 14,       // A B C, also upper-latin
+  LowerRoman = 15,       // i ii iii
+  UpperRoman = 16,       // I II III
+  LowerGreek = 17,       // α β γ, numbers where the font has no Greek letters
+};
 
 // Ink polarity for a block, distilled from `color` + `background-color` at PARSE time.
 //
@@ -157,6 +177,7 @@ constexpr uint8_t cssPageBreakWith(const uint8_t packed, const CssPageBreakSlot 
 //   bits 0-1  CssTextTransform
 //   bit  2    hyphens: none  (the ONLY hyphens value that changes anything -- see hyphensNone())
 //   bit  3    white-space: pre / pre-wrap / break-spaces (spaces and line breaks kept)
+//   bit  4    white-space: pre-line (line breaks kept, spaces collapsed)
 // A font family name as a 16-bit key: quotes and outer spaces stripped, ASCII case folded, never 0.
 // @font-face rules and font-family declarations meet on this key, so neither needs the other's table.
 inline uint16_t fontFamilyKeyOf(std::string_view name) {
@@ -206,6 +227,11 @@ inline uint16_t fontFamilyListKey(std::string_view list) {
 constexpr uint8_t CSS_TEXT_TRANSFORM_MASK = 0x03;
 constexpr uint8_t CSS_HYPHENS_NONE_BIT = 1 << 2;
 constexpr uint8_t CSS_PRESERVE_WHITESPACE_BIT = 1 << 3;
+constexpr uint8_t CSS_PRE_LINE_BIT = 1 << 4;
+constexpr uint8_t CSS_WHITE_SPACE_MASK = CSS_PRESERVE_WHITESPACE_BIT | CSS_PRE_LINE_BIT;
+
+// white-space, as far as layout tells the values apart: nowrap reads as Normal, pre-wrap and break-spaces as Pre.
+enum class CssWhiteSpace : uint8_t { Normal, Pre, PreLine };
 
 // Bitmask for tracking which properties have been explicitly set
 struct CssPropertyFlags {
@@ -378,7 +404,6 @@ struct CssStyle {
   void setBorderEdgeMask(const uint8_t edges) {
     borderEdges = static_cast<uint8_t>((borderEdges & ~BORDER_EDGE_MASK) | (edges & BORDER_EDGE_MASK));
   }
-  [[nodiscard]] bool isFullBorderBox() const { return defined.border && borderEdgeMask() == BORDER_ALL; }
 
   // Each side's own style and width, as a spec whose edge mask is that side's bit alone (0 = no
   // line). borderEdges stays the summary the vertical engine and edge-mask callers read.
@@ -424,16 +449,29 @@ struct CssStyle {
     textFlags = static_cast<uint8_t>(value ? (textFlags | CSS_HYPHENS_NONE_BIT)
                                            : (textFlags & static_cast<uint8_t>(~CSS_HYPHENS_NONE_BIT)));
   }
-  [[nodiscard]] bool preserveWhitespace() const { return (textFlags & CSS_PRESERVE_WHITESPACE_BIT) != 0; }
-  void setPreserveWhitespace(const bool value) {
-    textFlags = static_cast<uint8_t>(value ? (textFlags | CSS_PRESERVE_WHITESPACE_BIT)
-                                           : (textFlags & static_cast<uint8_t>(~CSS_PRESERVE_WHITESPACE_BIT)));
+  [[nodiscard]] CssWhiteSpace whiteSpace() const {
+    if ((textFlags & CSS_PRESERVE_WHITESPACE_BIT) != 0) return CssWhiteSpace::Pre;
+    return (textFlags & CSS_PRE_LINE_BIT) != 0 ? CssWhiteSpace::PreLine : CssWhiteSpace::Normal;
+  }
+  void setWhiteSpace(const CssWhiteSpace value) {
+    const uint8_t bit = value == CssWhiteSpace::Pre       ? CSS_PRESERVE_WHITESPACE_BIT
+                        : value == CssWhiteSpace::PreLine ? CSS_PRE_LINE_BIT
+                                                          : 0;
+    textFlags = static_cast<uint8_t>((textFlags & static_cast<uint8_t>(~CSS_WHITE_SPACE_MASK)) | bit);
   }
 
   // font-family as fontFamilyKeyOf() of its first non-generic name; 0 = the reader font.
   uint16_t fontFamilyKey = 0;
 
   CssPropertyFlags defined;  // Tracks which properties were explicitly set
+
+  // This style with every property but font-family unset.
+  [[nodiscard]] CssStyle fontFamilyOnly() const {
+    CssStyle only;
+    only.fontFamilyKey = fontFamilyKey;
+    only.defined.fontFamily = defined.fontFamily;
+    return only;
+  }
 
   // Apply properties from another style, only overwriting if the other style
   // has that property explicitly defined
@@ -551,7 +589,7 @@ struct CssStyle {
       defined.hyphens = 1;
     }
     if (base.hasWhiteSpace()) {
-      setPreserveWhitespace(base.preserveWhitespace());
+      setWhiteSpace(base.whiteSpace());
       defined.whiteSpace = 1;
     }
     if (base.hasFontFamily()) {

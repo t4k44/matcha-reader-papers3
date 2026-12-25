@@ -1,13 +1,12 @@
 #include "ReaderFontScale.h"
 
 #include <Logging.h>
+#include <fontIds.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <iterator>
-
-#include "../../../src/fontIds.h"
 
 namespace {
 
@@ -57,7 +56,7 @@ float lengthAsFontSizeMultiple(const CssLength& len) {
 
 // The point sizes each built-in reader family is compiled at, ascending. These are the
 // ONLY sizes a block can be laid out in: they cost no extra RAM beyond their glyph cache
-// because main.cpp registers all of them at boot.
+// because FontSetup.cpp registers all of them at boot.
 struct SizeStep {
   uint8_t pt;
   int fontId;

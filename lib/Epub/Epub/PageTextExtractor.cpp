@@ -1,6 +1,7 @@
 #include "PageTextExtractor.h"
 
-#include "Page.h"
+#include <Utf8.h>
+
 #include "VerticalParsedText.h"
 
 namespace {
@@ -25,13 +26,17 @@ void encodeUtf8(uint32_t cp, std::string& out) {
 
 }  // namespace
 
-std::string PageTextExtractor::fromVerticalPage(const VerticalPage& page, const int fontStyle) {
+std::string PageTextExtractor::fromVerticalPage(const VerticalPage& page, const int fontStyle, const bool listMarkers) {
   std::string text;
   text.reserve(page.glyphs.size() * 3);
 
   uint32_t prevParagraph = UINT32_MAX;
   for (const auto& g : page.glyphs) {
     if (fontStyle >= 0 && (g.style & 0x03) != fontStyle) continue;
+    if (g.renderKind == VerticalGlyph::ListMarker) {
+      if (listMarkers || fontStyle >= 0) text += page.glyphTextStr(g);
+      continue;
+    }
     if (g.paragraphIndex != prevParagraph) {
       if (prevParagraph != UINT32_MAX) {
         text.push_back('\n');
@@ -70,17 +75,34 @@ std::string PageTextExtractor::fromVerticalPage(const VerticalPage& page, const 
   return text;
 }
 
-std::string PageTextExtractor::fromHorizontalPage(const Page& page) {
-  std::string text;
-  for (const auto& el : page.elements) {
-    if (el->getTag() != TAG_PageLine) continue;
-    const auto& line = static_cast<const PageLine&>(*el);
-    if (!line.getBlock()) continue;
-    const auto& block = line.getBlock();
-    for (uint16_t i = 0; i < block->wordCount(); i++) {
-      if (!text.empty()) text += " ";
-      text += block->wordText(i);
+void PageTextExtractor::forEachVerticalPageCharacter(const VerticalPage& page, const bool furigana,
+                                                     void (*visit)(void* ctx, uint8_t style, uint32_t codepoint),
+                                                     void* ctx) {
+  const auto visitText = [&](const uint8_t style, const std::string& text) {
+    for (const auto* p = reinterpret_cast<const unsigned char*>(text.c_str()); *p != '\0';) {
+      const uint32_t cp = utf8NextCodepoint(&p);
+      if (cp != 0) visit(ctx, style, cp);
+    }
+  };
+  for (const auto& g : page.glyphs) {
+    const auto style = static_cast<uint8_t>(g.style & 0x03);
+    const std::string& text = page.glyphTextStr(g);
+    if (VerticalParsedText::isImageMarker(g.codepoint)) continue;
+    if (g.renderKind == VerticalGlyph::ListMarker) {
+      const auto* p = reinterpret_cast<const unsigned char*>(text.c_str());
+      const uint32_t first = utf8NextCodepoint(&p);
+      if (first != 0x2022 && first != 0x25CB && first != 0x25A0) visitText(EpdFontFamily::REGULAR, text);
+      continue;
+    }
+    if (g.renderKind == VerticalGlyph::RotatedRun || g.renderKind == VerticalGlyph::UprightRun) {
+      visitText(style, text);
+      continue;
+    }
+    if (g.codepoint != 0) visit(ctx, style, g.codepoint);
+    // Ruby draws the body font at half size; which face it uses depends on the style.
+    if (furigana && !text.empty()) {
+      visitText(style, text);
+      visitText(EpdFontFamily::REGULAR, text);
     }
   }
-  return text;
 }

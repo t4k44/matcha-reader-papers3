@@ -6,31 +6,21 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <string>
 #include <vector>
 
 #include "CssParser.h"
 #include "ReaderFontScale.h"
+#include "VerticalBlockStyle.h"
+#include "test/ScopedTempDir.h"
 
 namespace {
 
-// The plain and PSRAM builds of this suite run in parallel under ctest.
-#ifdef BOARD_HAS_PSRAM
-constexpr char kDirPrefix[] = "cssparser-psram-";
-#else
-constexpr char kDirPrefix[] = "cssparser-";
-#endif
-
 class CssParserTest : public ::testing::Test {
  protected:
-  void SetUp() override {
-    dir_ = std::filesystem::temp_directory_path() /
-           (std::string(kDirPrefix) + std::to_string(::testing::UnitTest::GetInstance()->current_test_info()->line()));
-    std::filesystem::create_directories(dir_);
-  }
-  void TearDown() override { std::filesystem::remove_all(dir_); }
-
   std::string cachePath() const { return dir_.string(); }
 
   // Feeds CSS through the real streaming parser rather than poking the store directly.
@@ -44,7 +34,8 @@ class CssParserTest : public ::testing::Test {
     return parser.loadFromStream(file);
   }
 
-  std::filesystem::path dir_;
+  const ScopedTempDir tempDir_;
+  const std::filesystem::path& dir_ = tempDir_.path();
 };
 
 TEST_F(CssParserTest, FontInheritIsKeptThroughTheCascade) {
@@ -140,6 +131,53 @@ TEST_F(CssParserTest, CacheRoundTripPreservesRules) {
   EXPECT_FLOAT_EQ(style.marginTop.value, 2.0f);
 }
 
+// Every property of a record comes back in its own field: a second write of the loaded rules gives the same file, and
+// the vertical reader takes the same values from it.
+TEST_F(CssParserTest, ARecordKeepsEveryField) {
+  constexpr const char* CSS =
+      ".all { text-align: center; font-style: italic; font-weight: bold; text-decoration: underline;"
+      " direction: rtl; text-indent: 1.25em; margin: 2em 3px 4pt 5%; padding: 6em 7em 8em 9em; height: 10em;"
+      " width: 11em; font-size: 150%; line-height: 1.5; letter-spacing: 0.5em; display: inline-block;"
+      " vertical-align: super; border-top: 1px solid; border-left: 3px dashed; text-emphasis: open dot;"
+      " font-variant: small-caps; list-style-type: lower-greek; color: white; background-color: black;"
+      " page-break-before: always; page-break-inside: avoid; text-transform: uppercase; hyphens: none;"
+      " white-space: pre-line; font-family: Mincho; }\n"
+      ".one { margin-left: 0.75em; }\n";
+  const auto bytes = [this] {
+    std::ifstream in(cachePath() + "/css_rules.cache", std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  };
+  CssParser writer(cachePath());
+  ASSERT_TRUE(loadCss(writer, CSS));
+  const CssPropertyFlags defined = writer.resolveStyle("p", "all").defined;
+  uint32_t set = 0;
+  std::memcpy(&set, &defined, sizeof(defined));
+  // Bit 31 is padding.
+  EXPECT_EQ(set & 0x7FFFFFFFu, 0x7FFFFFFFu) << "a property has no value in this test";
+  ASSERT_TRUE(writer.saveToCache());
+  const std::string written = bytes();
+
+  CssParser reader(cachePath());
+  ASSERT_TRUE(reader.loadFromCache());
+  const CssStyle style = reader.resolveStyle("p", "all");
+  EXPECT_EQ(style.textIndent.value, 1.25f);
+  EXPECT_EQ(style.marginLeft.unit, CssUnit::Percent);
+  EXPECT_EQ(style.letterSpacing.value, 0.5f);
+  EXPECT_EQ(style.listStyleType, CssListStyleType::LowerGreek);
+  EXPECT_EQ(style.whiteSpace(), CssWhiteSpace::PreLine);
+  ASSERT_TRUE(reader.saveToCache());
+  EXPECT_EQ(bytes(), written);
+
+  const VerticalBlockStyle vertical = VerticalBlockStyle::of(style);
+  EXPECT_EQ(vertical.startEm, 2.0f);
+  EXPECT_EQ(vertical.indentEm, 1.25f);
+  EXPECT_EQ(vertical.fontScale, 1.5f);
+  EXPECT_EQ(vertical.borderEdges, CssStyle::BORDER_TOP | CssStyle::BORDER_LEFT);
+  EXPECT_EQ(vertical.listType, CssListStyleType::LowerGreek);
+  EXPECT_EQ(vertical.whiteSpace, CssWhiteSpace::PreLine);
+  EXPECT_EQ(vertical.bold, true);
+}
+
 TEST_F(CssParserTest, IncrementalAppendRoundTripsAndMergesAcrossFlushes) {
   {
     CssParser writer(cachePath());
@@ -167,7 +205,7 @@ void writeTwoStylesheetCache(CssParser& writer, const std::function<bool(const s
   const uint8_t aliases[] = {0, 1, 0};
   ASSERT_TRUE(writer.beginCacheAppend(&sources, aliases));
   writer.setSource(0);
-  ASSERT_TRUE(load("p { font-weight: bold; }\n"));
+  ASSERT_TRUE(load("p { font-style: italic; }\n"));
   ASSERT_TRUE(writer.appendRulesToCache());
   writer.clear();
   writer.setSource(1);
@@ -184,14 +222,10 @@ TEST_F(CssParserTest, ChapterAppliesOnlyTheStylesheetsItLinks) {
   }
   CssParser reader(cachePath());
   ASSERT_TRUE(reader.validateCache());
-  const auto filter = reader.stylesheetFilterFor({"OPS/css/text.css"});
-  ASSERT_TRUE(reader.loadFromCache(nullptr, &filter));
-  EXPECT_TRUE(reader.resolveStyle("p", "").defined.fontWeight);
+  const auto filter = reader.stylesheetFilterFor({"OPS/css/text.css"}).value();
+  ASSERT_TRUE(reader.loadFromCache({.stylesheets = &filter}));
+  EXPECT_TRUE(reader.resolveStyle("p", "").defined.fontStyle);
   EXPECT_FALSE(reader.resolveStyle("body", "").defined.textAlign) << "an unlinked stylesheet leaked into the chapter";
-
-  std::vector<CssParser::VerticalBlockRule> vertical;
-  reader.collectVerticalStyles(vertical, 256, &filter);
-  EXPECT_TRUE(vertical.empty()) << "the vertical engine centred a chapter from an unlinked stylesheet";
 }
 
 TEST_F(CssParserTest, LinkingAnIdenticalCopyAppliesTheOriginalsRules) {
@@ -200,9 +234,9 @@ TEST_F(CssParserTest, LinkingAnIdenticalCopyAppliesTheOriginalsRules) {
     writeTwoStylesheetCache(writer, [&](const std::string& css) { return loadCss(writer, css); });
   }
   CssParser reader(cachePath());
-  const auto filter = reader.stylesheetFilterFor({"OPS/css/copy.css"});
-  ASSERT_TRUE(reader.loadFromCache(nullptr, &filter));
-  EXPECT_TRUE(reader.resolveStyle("p", "").defined.fontWeight);
+  const auto filter = reader.stylesheetFilterFor({"OPS/css/copy.css"}).value();
+  ASSERT_TRUE(reader.loadFromCache({.stylesheets = &filter}));
+  EXPECT_TRUE(reader.resolveStyle("p", "").defined.fontStyle);
   EXPECT_FALSE(reader.resolveStyle("body", "").defined.textAlign);
 }
 
@@ -231,145 +265,39 @@ TEST_F(CssParserTest, LinkedStylesheetBringsInWhatItImports) {
   }
   CssParser reader(cachePath());
   ASSERT_TRUE(reader.validateCache());
-  const auto filter = reader.stylesheetFilterFor({"item/style/book-style.css"});
-  ASSERT_TRUE(reader.loadFromCache(nullptr, &filter));
+  const auto filter = reader.stylesheetFilterFor({"item/style/book-style.css"}).value();
+  ASSERT_TRUE(reader.loadFromCache({.stylesheets = &filter}));
   EXPECT_TRUE(reader.resolveStyle("div", "k-solid").hasBorder()) << "an @imported stylesheet was filtered out";
   EXPECT_TRUE(reader.resolveStyle("div", "start-1em").defined.marginTop) << "a nested @import was not followed";
   EXPECT_FALSE(reader.resolveStyle("body", "").defined.textAlign) << "an unlinked stylesheet leaked into the chapter";
-
-  std::vector<CssParser::VerticalBlockRule> vertical;
-  reader.collectVerticalStyles(vertical, 256, &filter);
-  EXPECT_EQ(vertical.size(), 2u) << "the vertical engine must see the imported box and indent rules";
 }
 
-// Chapter rebuilds collect again on the same parser: each filter gets its own result, and a
-// rebuilt cache is read afresh.
-TEST_F(CssParserTest, RepeatedVerticalCollectionFollowsFilterAndCacheRebuild) {
-  CssParser parser(cachePath());
-  writeTwoStylesheetCache(parser, [&](const std::string& css) { return loadCss(parser, css); });
-  const auto textOnly = parser.stylesheetFilterFor({"OPS/css/text.css"});
-  std::vector<CssParser::VerticalBlockRule> vertical;
-  EXPECT_EQ(parser.collectVerticalStyles(vertical), 1u);
-  EXPECT_EQ(parser.collectVerticalStyles(vertical, 256, &textOnly), 0u);
-  EXPECT_EQ(parser.collectVerticalStyles(vertical), 1u);
-  EXPECT_EQ(parser.collectVerticalStyles(vertical, 256, &textOnly), 0u);
-
-  const std::vector<std::string> sources{"OPS/css/text.css"};
-  const uint8_t aliases[] = {0};
-  ASSERT_TRUE(parser.beginCacheAppend(&sources, aliases));
-  parser.setSource(0);
-  ASSERT_TRUE(loadCss(parser, ".a { margin-top: 1em; }\n.b { text-align: center; }\n"));
-  ASSERT_TRUE(parser.appendRulesToCache());
-  parser.clear();
-  ASSERT_TRUE(parser.endCacheAppend(/*discard=*/false));
-  EXPECT_EQ(parser.collectVerticalStyles(vertical), 2u) << "a rebuilt cache served the old rules";
-
-  parser.deleteCache();
-  EXPECT_EQ(parser.collectVerticalStyles(vertical), 0u) << "a deleted cache served the old rules";
+TEST(CssParserListStyle, JapaneseAndChineseCounterStyles) {
+  const auto typeOf = [](const char* css) { return CssParser::parseInlineStyle(css).listStyleType; };
+  EXPECT_EQ(typeOf("list-style-type: cjk-decimal"), CssListStyleType::CjkDecimal);
+  EXPECT_EQ(typeOf("list-style-type: cjk-ideographic"), CssListStyleType::CjkIdeographic);
+  EXPECT_EQ(typeOf("list-style-type: japanese-informal"), CssListStyleType::JapaneseInformal);
+  EXPECT_EQ(typeOf("list-style-type: japanese-formal"), CssListStyleType::JapaneseFormal);
+  EXPECT_EQ(typeOf("list-style: Hiragana inside"), CssListStyleType::Hiragana);
+  EXPECT_EQ(typeOf("list-style-type: katakana"), CssListStyleType::Katakana);
+  EXPECT_EQ(typeOf("list-style-type: hiragana-iroha"), CssListStyleType::HiraganaIroha);
+  EXPECT_EQ(typeOf("list-style-type: katakana-iroha"), CssListStyleType::KatakanaIroha);
+  EXPECT_EQ(typeOf("list-style-type: decimal-leading-zero"), CssListStyleType::Decimal);
+  EXPECT_EQ(VerticalBlockStyle::of(CssParser::parseInlineStyle("list-style-type: katakana-iroha")).listType,
+            CssListStyleType::KatakanaIroha);
 }
 
-#ifdef BOARD_HAS_PSRAM
-TEST_F(CssParserTest, RepeatedVerticalCollectionSkipsTheCacheRead) {
-  CssParser parser(cachePath());
-  writeTwoStylesheetCache(parser, [&](const std::string& css) { return loadCss(parser, css); });
-  std::vector<CssParser::VerticalBlockRule> first;
-  ASSERT_EQ(parser.collectVerticalStyles(first), 1u);
-  // Removed behind the parser's back: only the memo can answer now.
-  std::filesystem::remove(std::filesystem::path(cachePath()) / "css_rules.cache");
-  std::vector<CssParser::VerticalBlockRule> again;
-  ASSERT_EQ(parser.collectVerticalStyles(again), 1u);
-  EXPECT_EQ(std::memcmp(first.data(), again.data(), sizeof(first[0])), 0);
-}
-#endif
-
-namespace {
-std::filesystem::path vstylesPath(const std::string& dir) { return std::filesystem::path(dir) / "css_vstyles.cache"; }
-}  // namespace
-
-// A reopened book (a new parser) reads the collected table back instead of scanning the rules.
-TEST_F(CssParserTest, VerticalStylesSurviveAReopenPerFilter) {
-  std::vector<CssParser::VerticalBlockRule> all, textOnly;
-  {
-    CssParser parser(cachePath());
-    writeTwoStylesheetCache(parser, [&](const std::string& css) { return loadCss(parser, css); });
-    const auto filter = parser.stylesheetFilterFor({"OPS/css/text.css"});
-    ASSERT_EQ(parser.collectVerticalStyles(all), 1u);
-    ASSERT_EQ(parser.collectVerticalStyles(textOnly, 256, &filter), 0u);
-  }
-  ASSERT_TRUE(std::filesystem::exists(vstylesPath(cachePath())));
-  CssParser reopened(cachePath());
-  const auto filter = reopened.stylesheetFilterFor({"OPS/css/text.css"});
-  std::vector<CssParser::VerticalBlockRule> got;
-  EXPECT_EQ(reopened.collectVerticalStyles(got, 256, &filter), 0u) << "another filter's entry was served";
-  ASSERT_EQ(reopened.collectVerticalStyles(got), 1u);
-  EXPECT_EQ(std::memcmp(all.data(), got.data(), sizeof(got[0])), 0);
-}
-
-TEST_F(CssParserTest, VerticalStylesFileIsDroppedWithTheRulesCache) {
-  CssParser parser(cachePath());
-  writeTwoStylesheetCache(parser, [&](const std::string& css) { return loadCss(parser, css); });
-  std::vector<CssParser::VerticalBlockRule> vertical;
-  ASSERT_EQ(parser.collectVerticalStyles(vertical), 1u);
-  ASSERT_TRUE(std::filesystem::exists(vstylesPath(cachePath())));
-
-  // A rebuild by another parser (the book reopened and its CSS parsed again).
-  {
-    CssParser writer(cachePath());
-    const std::vector<std::string> sources{"OPS/css/text.css"};
-    const uint8_t aliases[] = {0};
-    ASSERT_TRUE(writer.beginCacheAppend(&sources, aliases));
-    writer.setSource(0);
-    ASSERT_TRUE(loadCss(writer, ".a { margin-top: 1em; }\n.b { text-align: center; }\n"));
-    ASSERT_TRUE(writer.appendRulesToCache());
-    writer.clear();
-    ASSERT_TRUE(writer.endCacheAppend(/*discard=*/false));
-  }
-  EXPECT_FALSE(std::filesystem::exists(vstylesPath(cachePath())));
-  CssParser reopened(cachePath());
-  EXPECT_EQ(reopened.collectVerticalStyles(vertical), 2u);
-  reopened.deleteCache();
-  EXPECT_FALSE(std::filesystem::exists(vstylesPath(cachePath())));
-}
-
-// A file written for other rules (same path, different rules cache size) is not trusted.
-TEST_F(CssParserTest, VerticalStylesFromOtherRulesAreIgnored) {
-  {
-    CssParser parser(cachePath());
-    writeTwoStylesheetCache(parser, [&](const std::string& css) { return loadCss(parser, css); });
-    std::vector<CssParser::VerticalBlockRule> vertical;
-    ASSERT_EQ(parser.collectVerticalStyles(vertical), 1u);
-  }
-  const auto saved = std::filesystem::path(cachePath() + "-vstyles-other-rules.bin");
-  std::filesystem::copy_file(vstylesPath(cachePath()), saved, std::filesystem::copy_options::overwrite_existing);
-  {
-    CssParser writer(cachePath());
-    const std::vector<std::string> sources{"OPS/css/text.css"};
-    const uint8_t aliases[] = {0};
-    ASSERT_TRUE(writer.beginCacheAppend(&sources, aliases));
-    writer.setSource(0);
-    ASSERT_TRUE(loadCss(writer, ".a { margin-top: 1em; }\n.b { text-align: center; }\n"));
-    ASSERT_TRUE(writer.appendRulesToCache());
-    writer.clear();
-    ASSERT_TRUE(writer.endCacheAppend(/*discard=*/false));
-  }
-  std::filesystem::copy_file(saved, vstylesPath(cachePath()), std::filesystem::copy_options::overwrite_existing);
-  std::filesystem::remove(saved);
-  CssParser reopened(cachePath());
-  std::vector<CssParser::VerticalBlockRule> vertical;
-  EXPECT_EQ(reopened.collectVerticalStyles(vertical), 2u) << "a table from other rules was served";
-}
-
-TEST_F(CssParserTest, ATruncatedScanIsNotPersisted) {
-  {
-    CssParser parser(cachePath());
-    writeTwoStylesheetCache(parser, [&](const std::string& css) { return loadCss(parser, css); });
-  }
-  const auto rules = std::filesystem::path(cachePath()) / "css_rules.cache";
-  std::filesystem::resize_file(rules, std::filesystem::file_size(rules) - 3);  // last record cut short
-  CssParser parser(cachePath());
-  std::vector<CssParser::VerticalBlockRule> vertical;
-  parser.collectVerticalStyles(vertical);
-  EXPECT_FALSE(std::filesystem::exists(vstylesPath(cachePath())));
+TEST(CssParserListStyle, LettersAndRomanNumerals) {
+  const auto typeOf = [](const char* css) { return CssParser::parseInlineStyle(css).listStyleType; };
+  EXPECT_EQ(typeOf("list-style-type: lower-alpha"), CssListStyleType::LowerAlpha);
+  EXPECT_EQ(typeOf("list-style-type: lower-latin"), CssListStyleType::LowerAlpha);
+  EXPECT_EQ(typeOf("list-style-type: UPPER-ALPHA"), CssListStyleType::UpperAlpha);
+  EXPECT_EQ(typeOf("list-style-type: upper-latin"), CssListStyleType::UpperAlpha);
+  EXPECT_EQ(typeOf("list-style: lower-roman inside"), CssListStyleType::LowerRoman);
+  EXPECT_EQ(typeOf("list-style-type: upper-roman"), CssListStyleType::UpperRoman);
+  EXPECT_EQ(typeOf("list-style-type: lower-greek"), CssListStyleType::LowerGreek);
+  EXPECT_EQ(VerticalBlockStyle::of(CssParser::parseInlineStyle("list-style-type: lower-greek")).listType,
+            CssListStyleType::LowerGreek);
 }
 
 TEST_F(CssParserTest, ImportPathIsPercentDecoded) {
@@ -389,8 +317,8 @@ TEST_F(CssParserTest, ImportPathIsPercentDecoded) {
     ASSERT_TRUE(writer.endCacheAppend(/*discard=*/false));
   }
   CssParser reader(cachePath());
-  const auto filter = reader.stylesheetFilterFor({"OPS/book.css"});
-  ASSERT_TRUE(reader.loadFromCache(nullptr, &filter));
+  const auto filter = reader.stylesheetFilterFor({"OPS/book.css"}).value();
+  ASSERT_TRUE(reader.loadFromCache({.stylesheets = &filter}));
   EXPECT_TRUE(reader.resolveStyle("p", "").defined.fontWeight);
 }
 
@@ -402,9 +330,9 @@ TEST_F(CssParserTest, ChapterWithNoKnownLinkKeepsEveryStylesheet) {
   CssParser reader(cachePath());
   for (const std::vector<std::string>& links :
        {std::vector<std::string>{}, std::vector<std::string>{"OPS/css/missing.css"}}) {
-    const auto filter = reader.stylesheetFilterFor(links);
-    ASSERT_TRUE(reader.loadFromCache(nullptr, &filter));
-    EXPECT_TRUE(reader.resolveStyle("p", "").defined.fontWeight);
+    const auto filter = reader.stylesheetFilterFor(links).value();
+    ASSERT_TRUE(reader.loadFromCache({.stylesheets = &filter}));
+    EXPECT_TRUE(reader.resolveStyle("p", "").defined.fontStyle);
     EXPECT_TRUE(reader.resolveStyle("body", "").defined.textAlign);
   }
 }
@@ -430,6 +358,78 @@ TEST_F(CssParserTest, DiscardedAppendLeavesThePreviousCacheIntact) {
   ASSERT_TRUE(reader.loadFromCache()) << "the good cache was destroyed by a discarded re-parse";
   const CssStyle style = reader.resolveStyle("p", "");
   EXPECT_TRUE(style.defined.textAlign);
+}
+
+// A chapter with many classes keeps the rules of all of them, and skips the rules of classes it does not use.
+TEST_F(CssParserTest, AChapterWithManyClassesKeepsAllItsRules) {
+  {
+    CssParser writer(cachePath());
+    std::string css;
+    for (int i = 0; i < 300; i++)
+      css += ".Used" + std::to_string(i) + ", .other" + std::to_string(i) + " { margin-left: 1px; }\n";
+    ASSERT_TRUE(loadCss(writer, css));
+    ASSERT_TRUE(writer.saveToCache());
+  }
+  CssClassFilter usedClasses;
+  for (int i = 0; i < 300; i++) usedClasses.add(CssClassFilter::hash("used" + std::to_string(i)));
+  CssParser reader(cachePath());
+  ASSERT_TRUE(reader.loadFromCache({.classes = &usedClasses}));
+  for (int i = 0; i < 300; i++) {
+    EXPECT_TRUE(reader.resolveStyle("p", "used" + std::to_string(i)).hasMarginLeft()) << i;
+  }
+  // A few of the 300 others can pass the filter.
+  EXPECT_LT(reader.ruleCount(), 330u);
+}
+
+// A chapter that uses more different styles than the store holds keeps the first ones. The later rules that repeat a
+// stored style still fit.
+TEST_F(CssParserTest, AChapterWithTooManyStylesLoadsWithTheFirstOnes) {
+  {
+    CssParser writer(cachePath());
+    std::string css;
+    for (int i = 0; i < 400; i++) {
+      css += ".c" + std::to_string(i) + " { margin-left: " + std::to_string(i + 1) + "px; }\n";
+    }
+    css += ".again { margin-left: 1px; }\n.c0 { margin-left: 999px; }\n";
+    ASSERT_TRUE(writer.beginCacheAppend());
+    ASSERT_TRUE(loadCss(writer, css));
+    ASSERT_TRUE(writer.appendRulesToCache());
+    ASSERT_TRUE(writer.endCacheAppend(false));
+  }
+  CssParser reader(cachePath());
+  ASSERT_TRUE(reader.loadFromCache());
+  EXPECT_FALSE(reader.loadCanRetry());
+  EXPECT_EQ(reader.resolveStyle("p", "c1").marginLeft.value, 2.0f);
+  EXPECT_EQ(reader.resolveStyle("p", "c255").marginLeft.value, 256.0f);
+  EXPECT_FALSE(reader.resolveStyle("p", "c300").hasMarginLeft());
+  EXPECT_EQ(reader.resolveStyle("p", "again").marginLeft.value, 1.0f);
+}
+
+// A cache that is there but could not be read is worth another try. One that is missing is not.
+TEST_F(CssParserTest, AFailedCacheReadCanBeRetried) {
+  CssParser missing(cachePath());
+  EXPECT_FALSE(missing.loadFromCache());
+  EXPECT_FALSE(missing.loadCanRetry());
+  {
+    CssParser writer(cachePath());
+    ASSERT_TRUE(loadCss(writer, ".a { margin-top: 1em; }\n.b { margin-top: 2em; }\n"));
+    ASSERT_TRUE(writer.saveToCache());
+  }
+  // version, rule count, stylesheet count, then four reads for each rule
+  for (int reads = 0; reads < 11; reads++) {
+    SCOPED_TRACE(reads);
+    CssParser reader(cachePath());
+    HalFileTest::readsUntilFailure = reads;
+    const bool loaded = reader.loadFromCache();
+    HalFileTest::readsUntilFailure = -1;
+    EXPECT_FALSE(loaded);
+    EXPECT_TRUE(reader.loadCanRetry());
+    EXPECT_TRUE(reader.empty());
+    EXPECT_FALSE(reader.loadRanOutOfMemory());
+  }
+  CssParser reader(cachePath());
+  ASSERT_TRUE(reader.loadFromCache());
+  EXPECT_FALSE(reader.loadCanRetry());
 }
 
 TEST_F(CssParserTest, StaleCacheVersionIsRejected) {
@@ -607,8 +607,9 @@ TEST_F(CssParserTest, FirstLetterRuleSurvivesTheFilteredCacheRoundTrip) {
   }
 
   CssParser reader(cachePath());
-  const std::vector<std::string> usedClasses = {"opener"};
-  ASSERT_TRUE(reader.loadFromCache(&usedClasses));
+  CssClassFilter usedClasses;
+  usedClasses.add(CssClassFilter::hash("opener"));
+  ASSERT_TRUE(reader.loadFromCache({.classes = &usedClasses}));
 
   CssLength size;
   ASSERT_TRUE(reader.resolveFirstLetterFontSize("p", "opener", nullptr, size));
@@ -636,18 +637,20 @@ TEST_F(CssParserTest, PreservedWhitespaceSurvivesCacheAndNormalOverridesIt) {
     CssParser writer(cachePath());
     ASSERT_TRUE(loadCss(writer,
                         ".code { white-space: pre-wrap; }\n.plain { white-space: normal; }\n"
-                        ".wrap { white-space: break-spaces; }\n.odd { white-space: inherit; }\n"));
+                        ".wrap { white-space: break-spaces; }\n.odd { white-space: inherit; }\n"
+                        ".verse { white-space: pre-line; }\n"));
     ASSERT_TRUE(writer.saveToCache());
   }
   CssParser reader(cachePath());
   ASSERT_TRUE(reader.loadFromCache());
   const CssStyle code = reader.resolveStyle("div", "code");
   EXPECT_TRUE(code.hasWhiteSpace());
-  EXPECT_TRUE(code.preserveWhitespace());
-  EXPECT_TRUE(reader.resolveStyle("div", "wrap").preserveWhitespace());
+  EXPECT_EQ(code.whiteSpace(), CssWhiteSpace::Pre);
+  EXPECT_EQ(reader.resolveStyle("div", "wrap").whiteSpace(), CssWhiteSpace::Pre);
+  EXPECT_EQ(reader.resolveStyle("div", "verse").whiteSpace(), CssWhiteSpace::PreLine);
   const CssStyle plain = reader.resolveStyle("div", "plain");
   EXPECT_TRUE(plain.hasWhiteSpace());
-  EXPECT_FALSE(plain.preserveWhitespace());
+  EXPECT_EQ(plain.whiteSpace(), CssWhiteSpace::Normal);
   // An unsupported value leaves the property unset, so an inherited value keeps applying.
   EXPECT_FALSE(reader.resolveStyle("div", "odd").hasWhiteSpace());
 }
@@ -707,84 +710,39 @@ TEST_F(CssParserTest, InitialLetterSizesTheInitialUnlessFontSizeIsSet) {
 
 }  // namespace
 
-TEST_F(CssParserTest, AutoMarginsAndEndAlignReachTheVerticalEngine) {
+TEST_F(CssParserTest, EachTextDirectionHasItsOwnRules) {
   {
     CssParser writer(cachePath());
     ASSERT_TRUE(loadCss(writer,
                         ".vrtl .block-align-center { margin: auto 0; }\n"
                         ".vrtl .block-align-end { margin: auto 0 0 0; }\n"
                         ".align-end { text-align: right; }\n"
-                        ".wrapper { margin: auto; }\n"));
+                        ".wrapper { margin: auto; }\n"
+                        ".gap { margin-top: 1em; }\n"
+                        ".vrtl .gap { margin-top: 2em; }\n"
+                        ".hltr .gap { margin-top: 3em; }\n"
+                        ".note p { margin-top: 4em; }\n"));
     ASSERT_TRUE(writer.saveToCache());
   }
-  CssParser reader(cachePath());
-  ASSERT_TRUE(reader.loadFromCache());
-  // A horizontal layout still reads an auto margin as 0.
-  const CssStyle centered = reader.resolveStyle("div", "block-align-center");
-  EXPECT_FLOAT_EQ(centered.marginTop.toPixels(16.0f), 0.0f);
+  CssParser horizontal(cachePath());
+  ASSERT_TRUE(horizontal.loadFromCache());
+  EXPECT_FALSE(horizontal.resolveStyle("div", "block-align-center").hasMarginTop());
+  EXPECT_FLOAT_EQ(horizontal.resolveStyle("div", "gap").marginTop.value, 3.0f);
 
-  std::vector<CssParser::VerticalBlockRule> vertical;
-  reader.collectVerticalStyles(vertical);
-  const auto styleOf = [&](const char* cls) {
-    const uint32_t hash = CssParser::blockSelectorHash(cls, strlen(cls));
-    for (const auto& rule : vertical) {
-      if (rule.classHash == hash) return rule.style;
-    }
-    return CssParser::VerticalBlockStyle{};
-  };
-  EXPECT_EQ(styleOf("block-align-center").blockAlign, CssParser::VERTICAL_BLOCK_CENTER);
-  EXPECT_EQ(styleOf("block-align-end").blockAlign, CssParser::VERTICAL_BLOCK_END);
+  CssParser vertical(cachePath());
+  ASSERT_TRUE(vertical.loadFromCache({.verticalText = true}));
+  const auto styleOf = [&](const char* cls) { return VerticalBlockStyle::of(vertical.resolveStyle("div", cls)); };
+  EXPECT_EQ(styleOf("block-align-center").blockAlign, VerticalBlockStyle::BlockAlign::Center);
+  EXPECT_EQ(styleOf("block-align-end").blockAlign, VerticalBlockStyle::BlockAlign::End);
   EXPECT_TRUE(styleOf("align-end").alignEnd);
   EXPECT_FALSE(styleOf("align-end").alignCenter);
-  EXPECT_EQ(styleOf("wrapper").blockAlign, 0) << "a plain auto margin centres a wrapper horizontally, not a block";
-}
+  EXPECT_EQ(styleOf("wrapper").blockAlign, VerticalBlockStyle::BlockAlign::None)
+      << "a plain auto margin centres a wrapper horizontally, not a block";
+  EXPECT_FLOAT_EQ(styleOf("gap").startEm, 2.0f);
 
-namespace {
-void writeFile(const std::string& path, const std::string& text) {
-  std::FILE* f = std::fopen(path.c_str(), "wb");
-  std::fwrite(text.data(), 1, text.size(), f);
-  std::fclose(f);
-}
-}  // namespace
-
-// A chapter with no <style> is remembered, so its rebuild does not scan the HTML again; one with
-// <style> is read every time.
-TEST_F(CssParserTest, ChapterWithoutStylesIsNotScannedTwice) {
-  CssParser parser(cachePath());
-  const std::string plain = cachePath() + "/plain.html";
-  const std::string styled = cachePath() + "/styled.html";
-  writeFile(plain, "<html><head></head><body><p>a</p></body></html>");
-  writeFile(styled, "<html><head><style>.k { margin-top: 1em; }</style></head><body></body></html>");
-  std::vector<CssParser::VerticalBlockRule> out;
-  out.reserve(256);
-  EXPECT_EQ(parser.appendChapterVerticalStyles(plain, out), 0u);
-  // Changed behind the parser's back: the remembered answer still holds for this chapter.
-  writeFile(plain, "<html><head><style>.k { margin-top: 1em; }</style></head><body></body></html>");
-  EXPECT_EQ(parser.appendChapterVerticalStyles(plain, out), 0u);
-  EXPECT_EQ(parser.appendChapterVerticalStyles(styled, out), 1u);
-  out.clear();
-  EXPECT_EQ(parser.appendChapterVerticalStyles(styled, out), 1u);
-  out.clear();
-  EXPECT_EQ(parser.appendChapterVerticalStyles(plain, out), 1u) << "another chapter in between forgets it";
-}
-
-TEST_F(CssParserTest, ChapterStylesWithNothingVerticalAreNotScannedTwice) {
-  CssParser parser(cachePath());
-  const std::string path = cachePath() + "/bold.html";
-  writeFile(path, "<html><head><style>p { font-weight: bold; }</style></head><body></body></html>");
-  std::vector<CssParser::VerticalBlockRule> out;
-  out.reserve(256);
-  EXPECT_EQ(parser.appendChapterVerticalStyles(path, out), 0u);
-  writeFile(path, "<html><head><style>.k { margin-top: 1em; }</style></head><body></body></html>");
-  EXPECT_EQ(parser.appendChapterVerticalStyles(path, out), 0u) << "the chapter was scanned again";
-}
-
-TEST_F(CssParserTest, AMissingChapterFileIsNotRememberedAsUnstyled) {
-  CssParser parser(cachePath());
-  const std::string path = cachePath() + "/late.html";
-  std::vector<CssParser::VerticalBlockRule> out;
-  out.reserve(256);
-  EXPECT_EQ(parser.appendChapterVerticalStyles(path, out), 0u);  // not there yet: an open error
-  writeFile(path, "<html><head><style>.k { margin-top: 1em; }</style></head><body></body></html>");
-  EXPECT_EQ(parser.appendChapterVerticalStyles(path, out), 1u);
+  CssElementPath path;
+  path.push("div");
+  path.setTopClasses("note");
+  path.push("p");
+  EXPECT_FLOAT_EQ(VerticalBlockStyle::of(vertical.resolveStyle("p", "", &path)).startEm, 4.0f);
 }

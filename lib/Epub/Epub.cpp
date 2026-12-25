@@ -4,6 +4,7 @@
 #include <BmpToBmpConverter.h>
 #include <BufferedFile.h>
 #include <BuildScratch.h>
+#include <CoverBmpFile.h>
 #include <FsHelpers.h>
 #include <GifImageLayout.h>
 #include <GifLimitedWriter.h>
@@ -69,21 +70,22 @@ std::string_view tagAttribute(const std::string_view tag, const std::string_view
 
 // The archive paths of the stylesheets an (X)HTML file's head links. Only the head is read: links
 // that matter come before <body>, and a chapter is otherwise hundreds of KB.
-void collectLinkedStylesheets(const std::string& htmlPath, const std::string& chapterHref,
+// False when the file could not be read.
+bool collectLinkedStylesheets(const std::string& htmlPath, const std::string& chapterHref,
                               std::vector<std::string>& out) {
   out.clear();
   constexpr size_t HEAD_BYTES = 4096;
   constexpr size_t MAX_LINKS = 16;
   HalFile file;
-  if (!Storage.openFileForRead("EBP", htmlPath, file)) return;
+  if (!Storage.openFileForRead("EBP", htmlPath, file)) return false;
   // Heap, not stack: far past the stack budget, and released before the build allocates.
   auto buf = makeUniqueNoThrow<char[]>(HEAD_BYTES);
   if (!buf) {
     LOG_ERR("EBP", "OOM: %u bytes for stylesheet link scan", static_cast<unsigned>(HEAD_BYTES));
-    return;  // empty: the chapter gets every stylesheet, as before
+    return false;
   }
   const int n = file.read(reinterpret_cast<uint8_t*>(buf.get()), HEAD_BYTES);
-  if (n <= 0) return;
+  if (n < 0) return false;
   std::string_view head(buf.get(), static_cast<size_t>(n));
   if (const size_t body = findAsciiCaseless(head, "<body"); body != std::string_view::npos) {
     head = head.substr(0, body);
@@ -105,6 +107,7 @@ void collectLinkedStylesheets(const std::string& htmlPath, const std::string& ch
     if (decoded.empty()) continue;
     out.push_back(FsHelpers::normalisePath(decoded[0] == '/' ? decoded : chapterDir + decoded));
   }
+  return true;
 }
 
 constexpr size_t COVER_WRITE_BUFFER_SIZE = 16 * 1024;
@@ -167,6 +170,27 @@ class StopTrackingPrint final : public Print {
 
  private:
   Print& output;
+};
+
+// The TXT/MD converter always runs to the end and reports a short write as an error. After an allowed
+// early stop, this drops the rest instead.
+class EarlyStopSink final : public Print {
+ public:
+  EarlyStopSink(Print& out, const bool allowEarlyStop) : out(out), allowEarlyStop(allowEarlyStop) {}
+
+  size_t write(uint8_t c) override { return write(&c, 1); }
+  size_t write(const uint8_t* buffer, size_t size) override {
+    if (stopped) return size;
+    const size_t written = out.write(buffer, size);
+    if (written == size || !allowEarlyStop) return written;
+    stopped = true;
+    return size;
+  }
+
+ private:
+  Print& out;
+  const bool allowEarlyStop;
+  bool stopped = false;
 };
 
 // Drops a present-but-incomplete artifact so the conversion that follows retries instead of
@@ -485,6 +509,14 @@ void Epub::discoverCssFilesFromZip(ZipFile* sharedZip) {
   }
 }
 
+// Only indexing reads these. If they stay allocated while the book is open, they split the largest
+// free heap block. Swap, because clear() keeps the buffer.
+void Epub::releaseIndexingLists() {
+  std::vector<std::string>().swap(cssFiles);
+  std::string().swap(tocNcxItem);
+  std::string().swap(tocNavItem);
+}
+
 void Epub::parseCssFiles() const {
   // Maximum CSS file size we'll attempt to parse (uncompressed)
   // Larger files risk memory exhaustion on ESP32
@@ -508,11 +540,12 @@ void Epub::parseCssFiles() const {
 
   LOG_DBG("EBP", "CSS files to parse: %zu", cssFiles.size());
 
-  // See if we have a cached version of the CSS rules
-  if (cssParser->hasCache()) {
+  // A cache of another version, e.g. from before a firmware update, does not count.
+  if (cssParser->hasCache() && cssParser->validateCache()) {
     LOG_DBG("EBP", "CSS cache exists, skipping parseCssFiles");
     return;
   }
+  cssParser->deleteCache();
 
   // Some converters emit one byte-identical stylesheet per chapter (100+ .css
   // entries), and each parse costs a zip locate plus an SD extract round-trip.
@@ -546,7 +579,7 @@ void Epub::parseCssFiles() const {
   // starved the later files: one heavy 818-rule stylesheet left ~23KB free against the 64KB the
   // next parse needs, so the tail files were skipped on every single open and the cache -- being
   // partial -- was never written, re-triggering this whole parse at each book open.
-  bool skippedFileForHeap = false;
+  bool skippedFile = false;
   size_t totalRulesParsed = 0;
   // Each stylesheet's rules are tagged with its index, so a chapter can apply only the ones it
   // links. An identical copy is not parsed again (below); its alias points chapters that link it
@@ -592,7 +625,7 @@ void Epub::parseCssFiles() const {
     if (freeHeap < MIN_HEAP_FOR_CSS_PARSING || !windowAvailable) {
       LOG_ERR("EBP", "Insufficient heap for CSS parsing (free=%u, maxAlloc=%u, need %zu free and %u contiguous): %s",
               freeHeap, maxBlock, MIN_HEAP_FOR_CSS_PARSING, INFLATE_WINDOW_BYTES, cssPath.c_str());
-      skippedFileForHeap = true;
+      skippedFile = true;
       continue;
     }
 
@@ -628,7 +661,7 @@ void Epub::parseCssFiles() const {
       if (maxAlloc < INFLATE_WINDOW_BYTES ||
           HalMemory::largestBlockFor(InflateStream::stateBytes()) < InflateStream::stateBytes()) {
         LOG_ERR("EBP", "Could not read CSS file on low heap (maxAlloc=%u): %s", maxAlloc, cssPath.c_str());
-        skippedFileForHeap = true;
+        skippedFile = true;
       } else {
         LOG_ERR("EBP", "Could not read CSS file: %s", cssPath.c_str());
       }
@@ -646,7 +679,7 @@ void Epub::parseCssFiles() const {
       Storage.remove(tmpCssPath.c_str());
       continue;
     }
-    cssParser->loadFromStream(tempCssFile);
+    if (!cssParser->loadFromStream(tempCssFile)) skippedFile = true;  // a read error: the file is only read in part
     // Explicitly close() file before calling Storage.remove()
     tempCssFile.close();
     Storage.remove(tmpCssPath.c_str());
@@ -657,14 +690,14 @@ void Epub::parseCssFiles() const {
     cssParser->clear();
   }
 
-  // A parse that skipped whole files (heap) or dropped selectors mid-file (wasHeapTruncated,
+  // A parse that skipped whole files (heap, card error) or dropped selectors mid-file (wasHeapTruncated,
   // latched across files) is partial: caching it would freeze the degraded rule set permanently,
   // so discard and let the next open retry. Consumers (section builds) load rules from this
   // cache, so on discard this session's sections build with reduced styling -- same outcome as
   // the skipped files themselves, and self-healing once a later open completes the parse.
-  const bool partial = skippedFileForHeap || cssParser->wasHeapTruncated();
+  const bool partial = skippedFile || cssParser->wasHeapTruncated();
   if (partial) {
-    LOG_ERR("EBP", "CSS parse incomplete on low heap; discarding partial cache for retry next open");
+    LOG_ERR("EBP", "CSS parse incomplete; discarding partial cache for retry next open");
   }
   if (!cssParser->endCacheAppend(/*discard=*/partial || !cacheOk) && !partial && cacheOk) {
     LOG_ERR("EBP", "Failed to save CSS rules to cache");
@@ -713,8 +746,29 @@ bool Epub::load(const bool buildIfMissing, const bool skipLoadingCss, BmpConvert
     return false;
   }
 
-  // Try to load existing cache first
-  if (bookMetadataCache->load()) {
+  // Try to load existing cache first. A cached EPUB with an empty table of contents is built again: the parser
+  // that built it may have missed the contents (see BookMetadataCache::tocNeedsReread()).
+  bool cacheLoaded = bookMetadataCache->load();
+  if (cacheLoaded && buildIfMissing && !Txt::isTxtOrMd(filepath) && bookMetadataCache->tocNeedsReread()) {
+    LOG_INF("EBP", "Empty table of contents in the cache, reading the book again");
+    // Only book.bin is built again; the CSS is checked below as for any cached book.
+    bookMetadataCache = makeUniqueNoThrow<BookMetadataCache>(cachePath);
+    if (bookMetadataCache) buildCache(/*skipLoadingCss=*/true, shouldCancel, cancelCtx);
+    releaseIndexingLists();  // a build that stopped early still holds them
+    // A build cancelled or failed before it writes book.bin leaves the old one. One that failed while writing it
+    // removed it: the book is then built as a new one.
+    if (!bookMetadataCache || !bookMetadataCache->isLoaded()) {
+      bookMetadataCache = makeUniqueNoThrow<BookMetadataCache>(cachePath);
+      if (!bookMetadataCache) {
+        LOG_ERR("EBP", "OOM: metadata cache");
+        return false;
+      }
+      cacheLoaded = bookMetadataCache->load();
+      // A failed read counts towards the limit; a cancelled one does not.
+      if (cacheLoaded && !(shouldCancel && shouldCancel(cancelCtx))) bookMetadataCache->recordTocRead(false);
+    }
+  }
+  if (cacheLoaded) {
     if (Txt::isTxtOrMd(filepath)) {
       if (!Txt::validateCache(filepath, cachePath, bookMetadataCache->getCumulativeSize(0))) {
         LOG_DBG("EBP", "TXT/MD cache invalid or outdated: %s", filepath.c_str());
@@ -742,7 +796,9 @@ bool Epub::load(const bool buildIfMissing, const bool skipLoadingCss, BmpConvert
         cssParser->deleteCache();
 
         BookMetadataCache::BookMetadata cachedMetadata = bookMetadataCache->coreMetadata;
-        if (!parseContentOpf(cachedMetadata, /*writeSpineEntries=*/false, shouldCancel, cancelCtx)) {
+        // Tried twice: without the list the book is saved as one without stylesheets.
+        if (!parseContentOpf(cachedMetadata, /*writeSpineEntries=*/false, shouldCancel, cancelCtx) &&
+            !parseContentOpf(cachedMetadata, /*writeSpineEntries=*/false, shouldCancel, cancelCtx)) {
           LOG_ERR("EBP", "Could not parse content.opf from cached bookMetadata for CSS files");
           // continue anyway - book will work without CSS and we'll still load any inline style CSS
         } else {
@@ -750,13 +806,13 @@ bool Epub::load(const bool buildIfMissing, const bool skipLoadingCss, BmpConvert
         }
         bookMetadataCache.reset();
         parseCssFiles();
+        releaseIndexingLists();
         bookMetadataCache = makeUniqueNoThrow<BookMetadataCache>(cachePath);
         if (!bookMetadataCache || !bookMetadataCache->load()) {
           LOG_ERR("EBP", "Failed to reload cache after CSS rebuild");
           return false;
         }
-        // Invalidate section caches so they are rebuilt with the new CSS -- vertical ones too,
-        // which apply the same rules through collectVerticalStyles().
+        // Invalidate section caches so they are rebuilt with the new CSS, the vertical ones too.
         Storage.removeDir((cachePath + "/sections").c_str());
         Storage.removeDir((cachePath + "/vsections").c_str());
       }
@@ -786,7 +842,12 @@ bool Epub::load(const bool buildIfMissing, const bool skipLoadingCss, BmpConvert
   if (Txt::isTxtOrMd(filepath)) {
     return Txt::buildTxtCache(filepath, cachePath, bookMetadataCache);
   }
+  // A new book.bin starts counting its reads of the table of contents again.
+  bookMetadataCache->clearTocReads();
+  return buildCache(skipLoadingCss, shouldCancel, cancelCtx);
+}
 
+bool Epub::buildCache(const bool skipLoadingCss, BmpConvertCancelFn shouldCancel, void* cancelCtx) {
   // Cache doesn't exist or is invalid, build it
   LOG_DBG("EBP", "Cache not found, building spine/TOC cache");
   setupCacheDir();
@@ -882,13 +943,22 @@ bool Epub::load(const bool buildIfMissing, const bool skipLoadingCss, BmpConvert
     bookMetadataCache.reset();
     parseCssFiles();
     Storage.removeDir((cachePath + "/sections").c_str());
+    Storage.removeDir((cachePath + "/vsections").c_str());
   }
+
+  const bool tocComplete = tocParsed || (tocNavItem.empty() && tocNcxItem.empty());
+  releaseIndexingLists();
 
   // Reload the cache from disk so it's in the correct state
   bookMetadataCache = makeUniqueNoThrow<BookMetadataCache>(cachePath);
   if (!bookMetadataCache || !bookMetadataCache->load()) {
     LOG_ERR("EBP", "Failed to reload cache after writing");
     return false;
+  }
+  // An empty table of contents is complete when the book has no nav or NCX or one was read; a parse that failed
+  // (heap, card, parse error) is tried again at a later open, up to BookMetadataCache::TOC_READ_TRIES times.
+  if (bookMetadataCache->getTocCount() == 0) {
+    bookMetadataCache->recordTocRead(tocComplete);
   }
 
   LOG_DBG("EBP", "Loaded ePub: %s", filepath.c_str());
@@ -1036,71 +1106,60 @@ namespace {
 StaticSemaphore_t gifGenerationMutexStorage;
 const SemaphoreHandle_t gifGenerationMutex = xSemaphoreCreateMutexStatic(&gifGenerationMutexStorage);
 
-void removeGifTemporaryFile(const std::string& path) {
-  if (!Storage.remove(path.c_str()) && Storage.exists(path.c_str())) {
-    LOG_ERR("EBP", "Failed to remove GIF temporary file: %s", path.c_str());
-  }
-}
-
 bool extractGifCover(const Epub& epub, const std::string& href, const std::string& path) {
   HalFile file;
   bool success = false;
-  const ScopedCleanup cleanup{[&]() {
-    file.close();
-    if (!success) removeGifTemporaryFile(path);
-  }};
-  if (!Storage.openFileForWrite("EBP", path, file)) {
-    LOG_ERR("EBP", "Failed to create GIF extraction file: %s", path.c_str());
-    return false;
+  if (Storage.openFileForWrite("EBP", path, file)) {
+    GifLimitedWriter limited(file, GifCommon::MAX_FILE_BYTES);
+    success = epub.readItemContentsToStream(href, limited, 1024);
+    success = file.close() && success;
   }
-  GifLimitedWriter limited(file, GifCommon::MAX_FILE_BYTES);
-  success = epub.readItemContentsToStream(href, limited, 1024);
-  const bool closed = file.close();
-  success = success && closed;
-  if (!success) LOG_ERR("EBP", "GIF extraction failed, exceeded byte limit, or could not close: %s", path.c_str());
+  if (!success) {
+    LOG_ERR("EBP", "GIF extraction failed, exceeded byte limit, or could not close: %s", path.c_str());
+    Storage.remove(path.c_str());
+  }
   return success;
 }
 
+// Converts a cover unpacked at `imagePath` to `bmpPath`. The unpacked image is removed in any case.
 template <typename Convert>
-bool generateGifBmp(const Epub& epub, const std::string& href, const std::string& bmpPath, Convert convert) {
+bool convertUnpackedCover(const std::string& imagePath, const char* type, const std::string& bmpPath,
+                          const Convert& convert) {
+  HalFile image;
+  CoverBmpFile bmp;
+  const bool success = Storage.openFileForRead("EBP", imagePath, image) && bmp.open("EBP", bmpPath) &&
+                       bmp.finish(convert(image, bmp.stream()));
+  if (image.isOpen()) image.close();  // before the remove
+  Storage.remove(imagePath.c_str());
+  if (!success) {
+    LOG_ERR("EBP", "Could not convert %s cover to %s", type, bmpPath.c_str());
+    return false;
+  }
+  LOG_DBG("EBP", "Converted %s cover to %s", type, bmpPath.c_str());
+  return true;
+}
+
+template <typename Convert>
+bool generateGifBmp(const Epub& epub, const std::string& href, const std::string& bmpPath, const Convert& convert) {
   if (!gifGenerationMutex || xSemaphoreTake(gifGenerationMutex, portMAX_DELAY) != pdTRUE) {
     LOG_ERR("EBP", "Failed to lock GIF cache generation");
     return false;
   }
   const ScopedCleanup unlock{[]() { xSemaphoreGive(gifGenerationMutex); }};
   // Another caller may have completed this cache while we waited.
-  if (Storage.exists(bmpPath.c_str())) return true;
+  if (FsHelpers::hasCompleteBmp("EBP", bmpPath)) return true;
 
-  const auto gifTempPath = epub.getCachePath() + "/.cover.gif";
-  const auto bmpTempPath = bmpPath + ".tmp";
-  if (!extractGifCover(epub, href, gifTempPath)) return false;
+  const auto imagePath = epub.getCachePath() + "/.cover.gif";
+  return extractGifCover(epub, href, imagePath) && convertUnpackedCover(imagePath, "gif", bmpPath, convert);
+}
 
-  HalFile gifFile;
-  if (!Storage.openFileForRead("EBP", gifTempPath, gifFile)) {
-    LOG_ERR("EBP", "Failed to open extracted GIF: %s", gifTempPath.c_str());
-    removeGifTemporaryFile(gifTempPath);
-    return false;
-  }
-  HalFile bmpFile;
-  if (!Storage.openFileForWrite("EBP", bmpTempPath, bmpFile)) {
-    LOG_ERR("EBP", "Failed to create GIF BMP: %s", bmpPath.c_str());
-    gifFile.close();
-    removeGifTemporaryFile(gifTempPath);
-    removeGifTemporaryFile(bmpTempPath);
-    return false;
-  }
-
-  bool success = convert(gifFile, bmpFile);
-  const bool sourceClosed = gifFile.close();
-  const bool outputClosed = bmpFile.close();
-  success = success && sourceClosed && outputClosed;
-  removeGifTemporaryFile(gifTempPath);
-  if (success && !Storage.rename(bmpTempPath.c_str(), bmpPath.c_str())) {
-    LOG_ERR("EBP", "Failed to publish GIF BMP: %s", bmpPath.c_str());
-    success = false;
-  }
-  if (!success) removeGifTemporaryFile(bmpTempPath);
-  return success;
+// Unpacks a JPG or PNG cover into the cache folder and converts it to `bmpPath`.
+template <typename Convert>
+bool convertCoverImage(const Epub& epub, const std::string& href, const char* type, const std::string& bmpPath,
+                       const BmpConvertCancelFn shouldCancel, void* const cancelCtx, const Convert& convert) {
+  const auto imagePath = epub.getCachePath() + "/.cover." + type;
+  return epub.extractItemToFile(href, imagePath, shouldCancel, cancelCtx) &&
+         convertUnpackedCover(imagePath, type, bmpPath, convert);
 }
 }  // namespace
 
@@ -1129,75 +1188,23 @@ bool Epub::generateCoverBmp(bool cropped, bool originalThresholds) const {
                                        originalThresholds);
   }
 
-  if (FsHelpers::hasJpgExtension(coverImageHref)) {
-    LOG_DBG("EBP", "Generating BMP from JPG cover image (%s mode%s)", cropped ? "cropped" : "fit",
-            originalThresholds ? ", original thresholds" : "");
-    const auto coverJpgTempPath = getCachePath() + "/.cover.jpg";
-    if (!extractItemToFile(coverImageHref, coverJpgTempPath)) return false;
-
-    HalFile coverJpg;
-    if (!Storage.openFileForRead("EBP", coverJpgTempPath, coverJpg)) {
-      return false;
-    }
-
-    HalFile coverBmp;
-    if (!Storage.openFileForWrite("EBP", getCoverBmpPath(cropped, originalThresholds), coverBmp)) {
-      return false;
-    }
-    const bool success = JpegToBmpConverter::jpegFileToBmpStream(coverJpg, coverBmp, cropped, originalThresholds);
-    // Explicitly close() files before calling Storage.remove()
-    coverJpg.close();
-    coverBmp.close();
-    Storage.remove(coverJpgTempPath.c_str());
-
-    if (!success) {
-      LOG_ERR("EBP", "Failed to generate BMP from cover image");
-      Storage.remove(getCoverBmpPath(cropped, originalThresholds).c_str());
-    }
-    LOG_DBG("EBP", "Generated BMP from JPG cover image, success: %s", success ? "yes" : "no");
-    return success;
-  }
-
-  if (FsHelpers::hasPngExtension(coverImageHref)) {
-    LOG_DBG("EBP", "Generating BMP from PNG cover image (%s mode%s)", cropped ? "cropped" : "fit",
-            originalThresholds ? ", original thresholds" : "");
-    const auto coverPngTempPath = getCachePath() + "/.cover.png";
-    if (!extractItemToFile(coverImageHref, coverPngTempPath)) return false;
-
-    HalFile coverPng;
-    if (!Storage.openFileForRead("EBP", coverPngTempPath, coverPng)) {
-      return false;
-    }
-
-    HalFile coverBmp;
-    if (!Storage.openFileForWrite("EBP", getCoverBmpPath(cropped, originalThresholds), coverBmp)) {
-      return false;
-    }
-    const bool success = PngToBmpConverter::pngFileToBmpStream(coverPng, coverBmp, cropped, originalThresholds);
-    // Explicitly close() files before calling Storage.remove()
-    coverPng.close();
-    coverBmp.close();
-    Storage.remove(coverPngTempPath.c_str());
-
-    if (!success) {
-      LOG_ERR("EBP", "Failed to generate BMP from PNG cover image");
-      Storage.remove(getCoverBmpPath(cropped, originalThresholds).c_str());
-    }
-    LOG_DBG("EBP", "Generated BMP from PNG cover image, success: %s", success ? "yes" : "no");
-    return success;
+  const bool isJpg = FsHelpers::hasJpgExtension(coverImageHref);
+  if (isJpg || FsHelpers::hasPngExtension(coverImageHref)) {
+    return convertCoverImage(
+        *this, coverImageHref, isJpg ? "jpg" : "png", getCoverBmpPath(cropped, originalThresholds), nullptr, nullptr,
+        [&](HalFile& image, HalFile& bmp) {
+          return isJpg ? JpegToBmpConverter::jpegFileToBmpStream(image, bmp, cropped, originalThresholds)
+                       : PngToBmpConverter::pngFileToBmpStream(image, bmp, cropped, originalThresholds);
+        });
   }
 
   if (FsHelpers::hasBmpExtension(coverImageHref)) {
     LOG_DBG("EBP", "Using BMP cover image directly");
     const std::string outPath = getCoverBmpPath(cropped, originalThresholds);
 
-    HalFile coverBmp;
-    if (!Storage.openFileForWrite("EBP", outPath, coverBmp)) return false;
-    const bool copied = readItemContentsToStream(coverImageHref, coverBmp, 1024);
-    coverBmp.close();
-
-    if (!copied) {
-      Storage.remove(outPath.c_str());
+    CoverBmpFile coverBmp;
+    if (!coverBmp.open("EBP", outPath) ||
+        !coverBmp.finish(readItemContentsToStream(coverImageHref, coverBmp.stream(), 1024))) {
       return false;
     }
 
@@ -1231,11 +1238,7 @@ std::string Epub::getThumbBmpPath() const { return cachePath + "/thumb_[HEIGHT].
 std::string Epub::getThumbBmpPath(int height) const { return cachePath + "/thumb_" + std::to_string(height) + ".bmp"; }
 
 bool Epub::generateThumbBmp(int height, BmpConvertCancelFn shouldCancel, void* cancelCtx) const {
-  // Already generated, return true. Not exists(): every branch below opens the destination for
-  // writing before it knows the conversion will succeed, so a failed, cancelled or
-  // power-interrupted run leaves a 0-byte or truncated file. Answering "already generated" for
-  // that husk made the failure permanent AND invisible -- the caller drew a placeholder forever
-  // while this function reported success and never attempted the thumbnail again.
+  // Not exists(): a power cut during the conversion leaves an empty or cut file, which must be made again.
   const std::string thumbPath = getThumbBmpPath(height);
   if (FsHelpers::hasCurrentThumbBmp("EBP", thumbPath, THUMB_BMP_FORMAT)) return true;
   if (Storage.exists(thumbPath.c_str())) {
@@ -1251,36 +1254,6 @@ bool Epub::generateThumbBmp(int height, BmpConvertCancelFn shouldCancel, void* c
   return generateThumbBmpForCover(height, bookMetadataCache->coreMetadata.coverItemHref, shouldCancel, cancelCtx);
 }
 
-bool Epub::generateThumbBmpFromSource(int height) {
-  if (Storage.exists(getThumbBmpPath(height).c_str())) return true;
-  if (Txt::isTxtOrMd(filepath)) {
-    std::string companionCover = Txt::findCompanionCoverImage(filepath);
-    if (companionCover.empty()) return false;
-    setupCacheDir();
-    return generateThumbBmpForCover(height, companionCover);
-  }
-  // Parser input and metadata outlive parsing but exceed the small task stack budget.
-  auto metadata = makeUniqueNoThrow<BookMetadataCache::BookMetadata>();
-  auto zip = makeUniqueNoThrow<ZipFile>(filepath);
-  if (!metadata || !zip) {
-    LOG_ERR("EBP", "OOM: cover metadata");
-    return false;
-  }
-  if (!zip->open()) {
-    LOG_ERR("EBP", "Could not open EPUB for cover metadata");
-    return false;
-  }
-  if (!parseContentOpf(*metadata, /*writeSpineEntries=*/false, /*shouldCancel=*/nullptr, /*cancelCtx=*/nullptr,
-                       /*metadataOnly=*/false, zip.get())) {
-    return false;
-  }
-  zip.reset();
-  // The cover of a protected book is encrypted like everything else.
-  if (!decryptor && !openProtection()) return false;
-  setupCacheDir();
-  return generateThumbBmpForCover(height, metadata->coverItemHref);
-}
-
 bool Epub::generateThumbBmpForCover(int height, const std::string& coverImageHref, BmpConvertCancelFn shouldCancel,
                                     void* cancelCtx) const {
   if (coverImageHref.empty()) {
@@ -1292,68 +1265,19 @@ bool Epub::generateThumbBmpForCover(int height, const std::string& coverImageHre
     return Txt::convertCoverImageToBmp(coverImageHref, getThumbBmpPath(height), height);
   }
 
-  if (FsHelpers::hasJpgExtension(coverImageHref)) {
-    LOG_DBG("EBP", "Generating thumb BMP from JPG cover image");
-    const auto coverJpgTempPath = getCachePath() + "/.cover.jpg";
-    if (!extractItemToFile(coverImageHref, coverJpgTempPath, shouldCancel, cancelCtx)) return false;
-
-    HalFile coverJpg;
-    if (!Storage.openFileForRead("EBP", coverJpgTempPath, coverJpg)) {
-      return false;
-    }
-
-    HalFile thumbBmp;
-    if (!Storage.openFileForWrite("EBP", getThumbBmpPath(height), thumbBmp)) {
-      return false;
-    }
-    // Generate 1-bit BMP for fast home screen rendering (no gray passes needed).
-    // Cover the 2:3 cover box and let the converter trim the overflow: fitting by height alone
-    // left covers narrower than the box with a white strip beside them, and any leftover crop
-    // at draw time costs the slow per-pixel path (device report).
-    int THUMB_TARGET_WIDTH = (height * 2) / 3;
-    int THUMB_TARGET_HEIGHT = height;
-    const bool success = JpegToBmpConverter::jpegFileTo1BitBmpStreamWithSize(
-        coverJpg, thumbBmp, THUMB_TARGET_WIDTH, THUMB_TARGET_HEIGHT, shouldCancel, cancelCtx, &coverUnsupported_);
-    // Explicitly close() files before calling Storage.remove()
-    coverJpg.close();
-    thumbBmp.close();
-    Storage.remove(coverJpgTempPath.c_str());
-
-    if (!success) {
-      LOG_ERR("EBP", "Failed to generate thumb BMP from JPG cover image");
-      Storage.remove(getThumbBmpPath(height).c_str());
-    }
-    LOG_DBG("EBP", "Generated thumb BMP from JPG cover image, success: %s", success ? "yes" : "no");
-    return success;
-  } else if (FsHelpers::hasPngExtension(coverImageHref)) {
-    LOG_DBG("EBP", "Generating thumb BMP from PNG cover image");
-    const auto coverPngTempPath = getCachePath() + "/.cover.png";
-    if (!extractItemToFile(coverImageHref, coverPngTempPath, shouldCancel, cancelCtx)) return false;
-
-    HalFile coverPng;
-    if (!Storage.openFileForRead("EBP", coverPngTempPath, coverPng)) {
-      return false;
-    }
-
-    HalFile thumbBmp;
-    if (!Storage.openFileForWrite("EBP", getThumbBmpPath(height), thumbBmp)) {
-      return false;
-    }
-    int THUMB_TARGET_WIDTH = (height * 2) / 3;  // 2:3 cover box, see the JPG branch above
-    int THUMB_TARGET_HEIGHT = height;
-    const bool success = PngToBmpConverter::pngFileTo1BitBmpStreamWithSize(
-        coverPng, thumbBmp, THUMB_TARGET_WIDTH, THUMB_TARGET_HEIGHT, shouldCancel, cancelCtx);
-    // Explicitly close() files before calling Storage.remove()
-    coverPng.close();
-    thumbBmp.close();
-    Storage.remove(coverPngTempPath.c_str());
-
-    if (!success) {
-      LOG_ERR("EBP", "Failed to generate thumb BMP from PNG cover image");
-      Storage.remove(getThumbBmpPath(height).c_str());
-    }
-    LOG_DBG("EBP", "Generated thumb BMP from PNG cover image, success: %s", success ? "yes" : "no");
-    return success;
+  const bool isJpg = FsHelpers::hasJpgExtension(coverImageHref);
+  if (isJpg || FsHelpers::hasPngExtension(coverImageHref)) {
+    // A 1-bit BMP, which Home draws without gray passes. It covers the 2:3 cover box and the converter trims the
+    // overflow: fitted by height alone, a narrow cover leaves a white strip, and a crop while drawing is slow.
+    const int width = (height * 2) / 3;
+    return convertCoverImage(*this, coverImageHref, isJpg ? "jpg" : "png", getThumbBmpPath(height), shouldCancel,
+                             cancelCtx, [&](HalFile& image, HalFile& bmp) {
+                               return isJpg
+                                          ? JpegToBmpConverter::jpegFileTo1BitBmpStreamWithSize(
+                                                image, bmp, width, height, shouldCancel, cancelCtx, &coverUnsupported_)
+                                          : PngToBmpConverter::pngFileTo1BitBmpStreamWithSize(image, bmp, width, height,
+                                                                                              shouldCancel, cancelCtx);
+                             });
   } else if (FsHelpers::hasBmpExtension(coverImageHref)) {
     LOG_DBG("EBP", "Generating thumb BMP from BMP cover image");
     // The extracted source SURVIVES a failed attempt, and only a complete extraction is kept.
@@ -1374,7 +1298,7 @@ bool Epub::generateThumbBmpForCover(int height, const std::string& coverImageHre
         extracted = readItemContentsToStream(coverImageHref, bufferedCover, 1024, false, shouldCancel, cancelCtx);
         if (extracted) extracted = bufferedCover.finish();
       }
-      sourceBmp.close();
+      extracted = sourceBmp.close() && extracted;
       if (!extracted) {
         Storage.remove(sourceTmpPath.c_str());
         return false;
@@ -1390,19 +1314,14 @@ bool Epub::generateThumbBmpForCover(int height, const std::string& coverImageHre
       Storage.remove(sourcePath.c_str());
       return false;
     }
-    HalFile thumbBmp;
-    if (!Storage.openFileForWrite("EBP", getThumbBmpPath(height), thumbBmp)) {
-      sourceBmp.close();
-      return false;
-    }
-    const bool success = BmpToBmpConverter::bmpFileTo1BitBmpStreamWithSize(sourceBmp, thumbBmp, (height * 2) / 3,
-                                                                           height, shouldCancel, cancelCtx);
+    CoverBmpFile thumbBmp;
+    const bool success = thumbBmp.open("EBP", getThumbBmpPath(height)) &&
+                         thumbBmp.finish(BmpToBmpConverter::bmpFileTo1BitBmpStreamWithSize(
+                             sourceBmp, thumbBmp.stream(), (height * 2) / 3, height, shouldCancel, cancelCtx));
     sourceBmp.close();
-    thumbBmp.close();
 
     if (!success) {
       LOG_ERR("EBP", "Failed to generate thumb BMP from BMP cover image");
-      Storage.remove(getThumbBmpPath(height).c_str());
       return false;  // keep the extracted source: the next attempt resumes from the costly part
     }
     Storage.remove(sourcePath.c_str());  // consumed
@@ -1492,13 +1411,14 @@ bool Epub::readItemContentsToStream(const std::string& itemHref, Print& out, con
   }
 
   if (Txt::isTxtOrMd(filepath)) {
+    EarlyStopSink sink(out, allowEarlyStop);
     // Through the same cancellation wrapper as a zip entry: background work on a TXT book must
     // stop on a key press just like it does for an EPUB.
     if (shouldCancel) {
-      CancellablePrint cancellable(out, shouldCancel, cancelCtx);
+      CancellablePrint cancellable(sink, shouldCancel, cancelCtx);
       return Txt::streamTxtToHtml(filepath, cancellable);
     }
-    return Txt::streamTxtToHtml(filepath, out);
+    return Txt::streamTxtToHtml(filepath, sink);
   }
 
   const std::string path = FsHelpers::normalisePath(itemHref);
@@ -1541,9 +1461,9 @@ bool Epub::extractItemToFile(const std::string& itemHref, const std::string& des
   // 928KB illustration). 16KB chunks cut the round-trips 4x. readFileToStream allocates
   // 2x chunkSize transiently, so gate on the heap and keep 4KB as the tight-heap fallback.
   const size_t chunkSize = ESP.getMaxAllocHeap() >= 96 * 1024 ? 16384 : 4096;
-  const bool ok = readItemContentsToStream(itemHref, out, chunkSize, false, shouldCancel, cancelCtx);
-  out.flush();
-  out.close();
+  bool ok = readItemContentsToStream(itemHref, out, chunkSize, false, shouldCancel, cancelCtx);
+  // The close writes the last sector and the size.
+  ok = out.close() && ok;
   if (!ok) {
     Storage.remove(destPath.c_str());
   }
@@ -1575,6 +1495,11 @@ size_t Epub::getCumulativeSpineItemSize(const int spineIndex) const {
     return 0;
   }
   return bookMetadataCache->getCumulativeSize(spineIndex);
+}
+
+size_t Epub::getSpineItemSize(const int spineIndex) const {
+  const size_t before = spineIndex > 0 ? getCumulativeSpineItemSize(spineIndex - 1) : 0;
+  return getCumulativeSpineItemSize(spineIndex) - before;
 }
 
 BookMetadataCache::SpineEntry Epub::getSpineItem(const int spineIndex) const {
@@ -1696,10 +1621,10 @@ int Epub::resolveHrefToSpineIndex(const std::string& href) const {
   return filenameMatch;
 }
 
-CssParser::StylesheetFilter Epub::stylesheetFilterFor(const std::string& htmlPath,
-                                                      const std::string& chapterHref) const {
-  if (!cssParser) return {};
+std::optional<CssParser::StylesheetFilter> Epub::stylesheetFilterFor(const std::string& htmlPath,
+                                                                     const std::string& chapterHref) const {
+  if (!cssParser) return CssParser::StylesheetFilter{};
   std::vector<std::string> linked;
-  collectLinkedStylesheets(htmlPath, chapterHref, linked);
+  if (!collectLinkedStylesheets(htmlPath, chapterHref, linked)) return std::nullopt;
   return cssParser->stylesheetFilterFor(linked);
 }

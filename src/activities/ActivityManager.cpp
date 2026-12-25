@@ -42,9 +42,38 @@
 
 static portMUX_TYPE activityManagerSpinlock = portMUX_INITIALIZER_UNLOCKED;
 
+namespace {
+// The Home entry to select when Home opens from this screen.
+HomeMenuItem homeItemFor(const ScreenKind kind) {
+  switch (kind) {
+    case ScreenKind::FileBrowser:
+      return HomeMenuItem::FILE_BROWSER;
+    case ScreenKind::Library:
+      return HomeMenuItem::LIBRARY;
+    case ScreenKind::Plugins:
+      return HomeMenuItem::PLUGINS;
+    case ScreenKind::OpdsBrowser:
+      return HomeMenuItem::OPDS_BROWSER;
+    case ScreenKind::FileTransfer:
+    case ScreenKind::NetworkModeSelection:
+      return HomeMenuItem::FILE_TRANSFER;
+    case ScreenKind::Settings:
+      return HomeMenuItem::SETTINGS_MENU;
+    default:
+      return HomeMenuItem::NONE;
+  }
+}
+
+// Screens where a tap on the status bar opens the light panel.
+bool opensLightPanelFromStatusBar(const ScreenKind kind) {
+  return kind == ScreenKind::Home || kind == ScreenKind::FileBrowser || kind == ScreenKind::Settings ||
+         kind == ScreenKind::NetworkModeSelection;
+}
+}  // namespace
+
 ActivityManager::ActivityManager(GfxRenderer& renderer, MappedInputManager& mappedInput)
-    : renderer(renderer), mappedInput(mappedInput), renderingMutex(xSemaphoreCreateMutex()) {
-  assert(renderingMutex != nullptr && "Failed to create rendering mutex");
+    : renderer(renderer), mappedInput(mappedInput) {
+  RenderLock::createMutex();
   stackActivities.reserve(10);
 }
 
@@ -141,7 +170,15 @@ void ActivityManager::loop() {
     if (auto* reader = foregroundReader(); reader && (mappedInput.wasAnyPressed() || mappedInput.wasTouchActivity())) {
       reader->interruptBackgroundWork();
     }
-    if (!currentActivity->isHomeActivity() && mappedInput.wasHomeGesture()) {
+#if FREEINK_CAP_TOUCH && FREEINK_CAP_FRONTLIGHT
+    // Reading screens only.
+    if (SETTINGS.edgeLightSwipes && mappedInput.hasTouch() && Frontlight.present() && foregroundReader()) {
+      edgeLightSlide.update(mappedInput, renderer);
+    } else {
+      edgeLightSlide.cancel(mappedInput);
+    }
+#endif
+    if (currentActivity->kind() != ScreenKind::Home && mappedInput.wasHomeGesture()) {
       if (currentActivity->handleHomeGesture()) {
         return;
       }
@@ -154,16 +191,14 @@ void ActivityManager::loop() {
     // panels' etched glass makes unreliable). The reader keeps its clean page
     // (no status bar there to tap). Touch boards only, like the swipe itself.
     bool statusBarTap = false;
-    if (mappedInput.hasTouch() && (currentActivity->name == "Home" || currentActivity->name == "FileBrowser" ||
-                                   currentActivity->name == "Settings" || currentActivity->name == "SettingsList" ||
-                                   currentActivity->name == "NetworkModeSelection")) {
+    if (mappedInput.hasTouch() && opensLightPanelFromStatusBar(currentActivity->kind())) {
       int tx = 0;
       int ty = 0;
       // The header back button shares this band; its taps stay Back.
       statusBarTap = mappedInput.wasScreenTapped(tx, ty) && ty < 44 && !HeaderBackTapTarget::contains(tx, ty);
     }
     const bool lightPanelRequested = statusBarTap || mappedInput.wasLightPanelGesture();
-    if (lightPanelRequested && currentActivity->name == "FrontlightPanel") {
+    if (lightPanelRequested && currentActivity->kind() == ScreenKind::LightPanel) {
       popActivity();
       return;
     }
@@ -189,6 +224,12 @@ void ActivityManager::loop() {
     // cppcheck-suppress knownConditionTrueFalse ; activity callbacks above can set pendingAction
     if (pendingAction == PendingAction::None) currentActivity->loop();
   }
+
+#if FREEINK_CAP_TOUCH && FREEINK_CAP_FRONTLIGHT
+  // A screen change or sleep ends a slide in progress and saves its level,
+  // including a change the activity requested in this pass.
+  if (pendingAction != PendingAction::None) edgeLightSlide.cancel(mappedInput);
+#endif
 
   while (pendingAction != PendingAction::None) {
     // The page turner's radio gives its heap back before the next screen allocates. Its teardown
@@ -352,7 +393,7 @@ void ActivityManager::noteReaderResidue(const Activity& next) {
   // but a key press drops that pass, so the first other screen after a book takes it instead,
   // unless a HALF/FULL pass already ran. Sleep and readers pick their own waveform.
   readerResidueOwed = readerResidueOwed || currentActivity->isReaderActivity();
-  if (!readerResidueOwed || next.name == "Home" || next.name == "Sleep") return;
+  if (!readerResidueOwed || next.kind() == ScreenKind::Home || next.kind() == ScreenKind::Sleep) return;
   if (!next.isReaderActivity() && renderer.panelHasResidue()) renderer.promoteNextRefresh(HalDisplay::HALF_REFRESH);
   readerResidueOwed = false;
 }
@@ -497,22 +538,7 @@ void ActivityManager::goHome(HomeMenuItem initialMenuItem, bool cleanInitialRefr
   // plus repaints, against 502ms everywhere else.
   const bool leftReaderFrame = currentActivity && currentActivity->isReaderActivity();
 
-  if (initialMenuItem == HomeMenuItem::NONE && currentActivity) {
-    const auto& activityName = currentActivity->name;
-    if (activityName == "FileBrowser") {
-      initialMenuItem = HomeMenuItem::FILE_BROWSER;
-    } else if (activityName == "Library") {
-      initialMenuItem = HomeMenuItem::LIBRARY;
-    } else if (activityName == "PluginCatalog") {
-      initialMenuItem = HomeMenuItem::PLUGINS;
-    } else if (activityName == "OpdsBookBrowser") {
-      initialMenuItem = HomeMenuItem::OPDS_BROWSER;
-    } else if (activityName == "CrossPointWebServer") {
-      initialMenuItem = HomeMenuItem::FILE_TRANSFER;
-    } else if (activityName == "Settings" || activityName == "SettingsList") {
-      initialMenuItem = HomeMenuItem::SETTINGS_MENU;
-    }
-  }
+  if (initialMenuItem == HomeMenuItem::NONE && currentActivity) initialMenuItem = homeItemFor(currentActivity->kind());
   // Leaving a reader cleans on every board (upstream does so on the EEGO A4 alone: its gray page
   // ghosts in Home's dithered areas after a fast refresh).
   replaceActivity(
@@ -555,8 +581,8 @@ bool ActivityManager::isReaderActivity() const {
          (currentActivity && currentActivity->isReaderActivity());
 }
 
-bool ActivityManager::isForegroundReader() const {
-  return pendingAction == PendingAction::None && currentActivity && currentActivity->isReaderActivity();
+bool ActivityManager::isGoingHome() const {
+  return pendingAction == PendingAction::Replace && pendingActivity && pendingActivity->kind() == ScreenKind::Home;
 }
 
 ReaderActivity* ActivityManager::foregroundReader() const {
@@ -579,32 +605,51 @@ bool ActivityManager::remoteClick(const RemoteButton button) {
 }
 
 bool ActivityManager::isForegroundHomeShown() const {
-  return pendingAction == PendingAction::None && currentActivity && currentActivity->name == "Home" &&
+  return pendingAction == PendingAction::None && currentActivity && currentActivity->kind() == ScreenKind::Home &&
          paintedVisit.load(std::memory_order_acquire) == screenVisit;
 }
 
 bool ActivityManager::isOnlyHomeOrReader() const {
   return pendingAction == PendingAction::None && stackActivities.empty() && currentActivity &&
-         (currentActivity->name == "Home" || currentActivity->isReaderActivity());
-}
-
-bool ActivityManager::remoteShortcut(const bool readerMenu) {
-  auto* reader = foregroundReader();
-  if (!reader) return false;
-  const bool shown = reader->pageRendered.load(std::memory_order_acquire);
-  if (!remoteTurnAccepted(shown, RenderLock::peek(), reader->inputOverPage())) {
-    if (!shown || reader->inputOverPage()) return false;
-    queuedRemoteShortcut = readerMenu ? QueuedShortcut::ReaderMenu : QueuedShortcut::SaveQuote;
-    noteQueuedRemoteInput();
-    return true;
-  }
-  return reader->remoteShortcut(readerMenu);
+         (currentActivity->kind() == ScreenKind::Home || currentActivity->isReaderActivity());
 }
 
 namespace {
 constexpr int MAX_QUEUED_REMOTE_TURNS = 3;
 constexpr unsigned long QUEUED_REMOTE_TURN_MAX_AGE_MS = 4000;
 }  // namespace
+
+bool ActivityManager::remoteShortcut(const RemoteShortcut shortcut) {
+  auto* reader = foregroundReader();
+  if (!reader || !reader->supportsRemoteShortcuts()) return false;
+  const bool shown = reader->pageRendered.load(std::memory_order_acquire);
+  // Read before the render lock: the render clears it with the lock held.
+  const bool betweenChapters = reader->chapterChanging.load(std::memory_order_acquire);
+  const bool turnsWaiting = queuedRemoteTurnVisit == screenVisit && queuedRemoteTurns != 0;
+  const bool inOrder = shortcut == RemoteShortcut::Bookmark && (turnsWaiting || remoteBookmarkWaiting());
+  if (inOrder || !remoteTurnAccepted(shown, RenderLock::peek(), betweenChapters, reader->inputOverPage())) {
+    if (!shown || reader->inputOverPage()) return false;
+    noteQueuedRemoteInput();
+    if (shortcut == RemoteShortcut::Bookmark) {
+      const int before = queuedRemoteShortcut == shortcut ? queuedTurnsBeforeBookmark : 0;
+      queuedTurnsBeforeBookmark = static_cast<int8_t>(
+          std::clamp(before + queuedRemoteTurns, -MAX_QUEUED_REMOTE_TURNS, MAX_QUEUED_REMOTE_TURNS));
+      queuedRemoteTurns = 0;
+    }
+    queuedRemoteShortcut = shortcut;
+    return true;
+  }
+  return reader->remoteShortcut(shortcut);
+}
+
+bool ActivityManager::remoteSync() {
+  auto* reader = foregroundReader();
+  if (!reader || !reader->pageRendered.load(std::memory_order_acquire) || reader->inputOverPage()) return false;
+  reader->stopAutoPageTurn();
+  noteQueuedRemoteInput();
+  queuedRemoteSync = true;
+  return true;
+}
 
 bool ActivityManager::remoteTurn(const bool forward, const bool chapter) {
   if (!isRemoteReaderContext() || mappedInput.hasRemoteClick()) return false;
@@ -613,7 +658,10 @@ bool ActivityManager::remoteTurn(const bool forward, const bool chapter) {
     return !chapter && remoteClick(forward ? RemoteButton::Next : RemoteButton::Previous);
   }
   const bool shown = reader->pageRendered.load(std::memory_order_acquire);
-  if (!remoteTurnAccepted(shown, RenderLock::peek(), reader->inputOverPage())) {
+  // Read before the render lock, as in remoteShortcut(). Another chapter skip needs no page.
+  const bool betweenChapters = !chapter && reader->chapterChanging.load(std::memory_order_acquire);
+  if (remoteBookmarkWaiting() ||
+      !remoteTurnAccepted(shown, RenderLock::peek(), betweenChapters, reader->inputOverPage())) {
     // A press during a page draw or a background slice is kept, not lost: a remote has no held
     // state to read back later, so a dropped press is simply gone.
     if (!shown || chapter) return false;
@@ -624,7 +672,11 @@ bool ActivityManager::remoteTurn(const bool forward, const bool chapter) {
     return true;
   }
   const bool turned = chapter ? reader->skipPages(forward ? 1 : -1) : reader->pageTurn(forward);
-  if (turned) requestUpdate();
+  if (turned) {
+    if (chapter) queuedRemoteTurns = 0;  // meant for the chapter just left
+    reader->noteRemoteTurn();
+    requestUpdate();
+  }
   return turned;
 }
 
@@ -632,7 +684,8 @@ void ActivityManager::noteQueuedRemoteInput() {
   if (queuedRemoteTurnVisit != screenVisit) {
     queuedRemoteTurns = 0;
     queuedRemoteClick = RemoteButton::None;
-    queuedRemoteShortcut = QueuedShortcut::None;
+    queuedRemoteShortcut = RemoteShortcut::None;
+    queuedRemoteSync = false;
   }
   queuedRemoteTurnVisit = screenVisit;
   queuedRemoteTurnAtMs = millis();
@@ -640,16 +693,30 @@ void ActivityManager::noteQueuedRemoteInput() {
 }
 
 bool ActivityManager::applyQueuedRemoteInput() {
-  if (queuedRemoteTurns == 0 && queuedRemoteClick == RemoteButton::None && queuedRemoteShortcut == QueuedShortcut::None)
+  if (radioStoppedForSync && !queuedRemoteSync && pendingAction == PendingAction::None) {
+    // The sync was dropped or could not start, and the book is still in front: the remote comes back.
+    // A new screen visit starts the radio by itself.
+    const bool sameVisit = queuedRemoteTurnVisit == screenVisit;
+    if (sameVisit && !bleturner::beforeScreenChange(0, false)) return false;
+    radioStoppedForSync = false;
+    if (sameVisit) bleturner::requestConnect();
+  }
+  if (queuedRemoteTurns == 0 && queuedRemoteClick == RemoteButton::None &&
+      queuedRemoteShortcut == RemoteShortcut::None && !queuedRemoteSync)
     return false;
-  // Another screen, or a wait so long the reader would no longer expect it.
-  if (queuedRemoteTurnVisit != screenVisit || millis() - queuedRemoteTurnAtMs > QUEUED_REMOTE_TURN_MAX_AGE_MS) {
+  // Another screen, or a wait so long the reader would no longer expect it. A sync already stopping the
+  // radio goes on: a remote that fell silent can hold its link for several seconds.
+  if (queuedRemoteTurnVisit != screenVisit ||
+      (!radioStoppedForSync && millis() - queuedRemoteTurnAtMs > QUEUED_REMOTE_TURN_MAX_AGE_MS)) {
     queuedRemoteTurns = 0;
     queuedRemoteClick = RemoteButton::None;
-    queuedRemoteShortcut = QueuedShortcut::None;
+    queuedRemoteShortcut = RemoteShortcut::None;
+    queuedRemoteSync = false;
     return false;
   }
-  if (!isRemoteReaderContext() || RenderLock::peek() || requestedUpdate.load()) return false;
+  if (!isRemoteReaderContext()) return false;
+  if (auto* book = foregroundReader(); book && book->chapterChanging.load(std::memory_order_acquire)) return false;
+  if (RenderLock::peek() || requestedUpdate.load()) return false;
   if (queuedRemoteClick != RemoteButton::None) {
     // Refused while a device key is in this frame; tried again next loop.
     if (!mappedInput.injectRemoteClick(queuedRemoteClick)) return false;
@@ -659,20 +726,39 @@ bool ActivityManager::applyQueuedRemoteInput() {
   auto* reader = foregroundReader();
   if (!reader || reader->inputOverPage()) {
     queuedRemoteTurns = 0;
-    queuedRemoteShortcut = QueuedShortcut::None;
+    queuedRemoteShortcut = RemoteShortcut::None;
+    queuedRemoteSync = false;
     return false;
   }
-  if (queuedRemoteShortcut != QueuedShortcut::None) {
-    const bool readerMenu = queuedRemoteShortcut == QueuedShortcut::ReaderMenu;
-    queuedRemoteShortcut = QueuedShortcut::None;
-    queuedRemoteTurns = 0;  // the shortcut opens something over the page
-    return reader->remoteShortcut(readerMenu);
+  const bool bookmark = queuedRemoteShortcut == RemoteShortcut::Bookmark;
+  if (bookmark && queuedTurnsBeforeBookmark == 0) {
+    // Refused while the chapter a replayed turn led to is still loading; tried again next loop.
+    if (!reader->remoteShortcut(RemoteShortcut::Bookmark)) return false;
+    queuedRemoteShortcut = RemoteShortcut::None;
+    return true;
   }
-  const bool forward = queuedRemoteTurns > 0;
-  queuedRemoteTurns = static_cast<int8_t>(queuedRemoteTurns + (forward ? -1 : 1));
+  if (!bookmark && queuedRemoteShortcut != RemoteShortcut::None) {
+    const RemoteShortcut shortcut = queuedRemoteShortcut;
+    queuedRemoteShortcut = RemoteShortcut::None;
+    queuedRemoteTurns = 0;  // the shortcut opens something over the page
+    return reader->remoteShortcut(shortcut);
+  }
+  if (!bookmark && queuedRemoteTurns == 0) {
+    // The sync maps the position and opens TLS: the radio's heap first. Its stop can take several loops.
+    radioStoppedForSync = true;
+    if (!bleturner::beforeScreenChange(0, false)) return false;
+    queuedRemoteSync = false;
+    return reader->startProgressSync();
+  }
+  int8_t& turns = bookmark ? queuedTurnsBeforeBookmark : queuedRemoteTurns;
+  const bool forward = turns > 0;
+  turns = static_cast<int8_t>(turns + (forward ? -1 : 1));
   queuedRemoteTurnAtMs = millis();
   const bool turned = reader->pageTurn(forward);
-  if (turned) requestUpdate();
+  if (turned) {
+    reader->noteRemoteTurn();
+    requestUpdate();
+  }
   return turned;
 }
 
@@ -735,10 +821,9 @@ void ActivityManager::requestUpdateAndWait() {
   // Atomic section to perform checks
   taskENTER_CRITICAL(&activityManagerSpinlock);
   auto currTaskHandler = xTaskGetCurrentTaskHandle();
-  auto mutexHolder = xSemaphoreGetMutexHolder(renderingMutex);
   bool isRenderTask = (currTaskHandler == renderTaskHandle);
   bool alreadyWaiting = (waitingTaskHandle != nullptr);
-  bool holdingRenderLock = (mutexHolder == currTaskHandler);
+  bool holdingRenderLock = RenderLock::heldByCurrentTask();
   if (!alreadyWaiting && !isRenderTask && !holdingRenderLock) {
     waitingTaskHandle = currTaskHandler;
   }
@@ -756,74 +841,3 @@ void ActivityManager::requestUpdateAndWait() {
   xTaskNotify(renderTaskHandle, 1, eIncrement);
   ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
 }
-
-// RenderLock
-
-// renderingMutex is a plain (non-recursive) mutex, so a task that already holds it and
-// constructs another RenderLock would block on ITSELF, forever. That is never what a nested
-// acquire wants -- the state the inner lock is protecting is already protected by the outer one
-// -- and the paths that nest are not locally visible: openWordLookupPanel() has to hold the lock
-// across the panel's construction (the section's page slot must not be re-faulted while the scan
-// copies out of it), and the constructor's
-// japanese_lookup::HeapCare::reclaimAtOpen() takes the lock in turn. So a nested
-// acquire is a no-op that owns nothing; the OUTERMOST RenderLock still does the single release.
-bool RenderLock::heldByCurrentTask() {
-  return xSemaphoreGetMutexHolder(activityManager.renderingMutex) == xTaskGetCurrentTaskHandle();
-}
-
-RenderLock::RenderLock() {
-  if (heldByCurrentTask()) {
-    nested = true;
-    return;
-  }
-  xSemaphoreTake(activityManager.renderingMutex, portMAX_DELAY);
-  isLocked = true;
-}
-
-RenderLock::RenderLock([[maybe_unused]] Activity&) {
-  if (heldByCurrentTask()) {
-    nested = true;
-    return;
-  }
-  xSemaphoreTake(activityManager.renderingMutex, portMAX_DELAY);
-  isLocked = true;
-}
-
-// held() is true when this task is already the holder: the caller's guarantee (nobody else is
-// rendering) holds, and a zero-timeout take by the holder would otherwise fail spuriously.
-RenderLock::RenderLock(Try) {
-  if (heldByCurrentTask()) {
-    nested = true;
-    return;
-  }
-  isLocked = (xSemaphoreTake(activityManager.renderingMutex, 0) == pdTRUE);
-}
-
-RenderLock::RenderLock(const TryFor wait) {
-  if (heldByCurrentTask()) {
-    nested = true;
-    return;
-  }
-  isLocked = (xSemaphoreTake(activityManager.renderingMutex, pdMS_TO_TICKS(wait.ms)) == pdTRUE);
-}
-
-RenderLock::~RenderLock() { unlock(); }
-
-// A nested lock owns nothing, so it only drops its claim -- releasing here would hand the mutex
-// away while the outer scope still relies on it.
-void RenderLock::unlock() {
-  if (isLocked) {
-    xSemaphoreGive(activityManager.renderingMutex);
-    isLocked = false;
-  }
-  nested = false;
-}
-
-/**
- *
- * Checks if renderingMutex is busy.
- *
- * @return true if renderingMutex is busy, otherwise false.
- *
- */
-bool RenderLock::peek() { return xQueuePeek(activityManager.renderingMutex, NULL, 0) != pdTRUE; };

@@ -1,11 +1,13 @@
 #include "ClearCacheActivity.h"
 
+#include <DirListing.h>
 #include <GfxRenderer.h>
 #include <HalStorage.h>
 #include <I18n.h>
 #include <Logging.h>
 
 #include "MappedInputManager.h"
+#include "activities/SuccessAutoClose.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "util/BookCacheUtils.h"
@@ -120,6 +122,11 @@ void ClearCacheActivity::clearCache() {
       file.close();
     }
   }
+  if (listingCutShort(root)) {
+    // Caches the listing did not reach are still there: count them as one failure.
+    LOG_ERR("CLEAR_CACHE", "Listing of /.crosspoint cut short");
+    failedCount++;
+  }
   root.close();
 
   LOG_DBG("CLEAR_CACHE", "Cache cleared: %d removed, %d failed", clearedCount, failedCount);
@@ -140,11 +147,7 @@ void ClearCacheActivity::loop() {
   }
 
   if (state == SUCCESS || state == FAILED) {
-    int x = 0;
-    int y = 0;
-    if (mappedInput.wasPressed(MappedInputManager::Button::Back) || mappedInput.wasScreenTapped(x, y)) {
-      goBack();
-    }
+    if (resultScreenClosed(mappedInput, ResultKeys::Back)) goBack();
     return;
   }
 }

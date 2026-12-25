@@ -123,7 +123,6 @@ class CoverLibraryActivity final : public Activity, public TabRing::Host {
   static constexpr int GRID_ROW_GAP = 16;
   static constexpr int COVER_PADDING = 4;
   static constexpr int CELL_TEXT_GAP = 4;
-  static constexpr int SELECTION_RADIUS = 6;
 
   int getVisibleRows(int cellHeight, int contentHeight) const;
   int getCellHeight(int cellWidth) const;
@@ -157,7 +156,7 @@ class CoverLibraryActivity final : public Activity, public TabRing::Host {
   // cover) requests no redraw of its own.
   // The content highlight is drawn only while the content holds the cursor: with it in the
   // bottom bar, a second highlight on the last cover would read as two selections.
-  bool contentCursorShown() const { return selectorVisible && tabFocus < 0; }
+  bool contentCursorShown() const { return selectorVisible && lastRendered.tabFocus < 0; }
   void hideSelector() {
     if (!selectorVisible) return;
     selectorVisible = false;
@@ -210,8 +209,8 @@ class CoverLibraryActivity final : public Activity, public TabRing::Host {
   // render is required (scroll, data reload, first render).
   bool tryPartialSelectionRedraw();
 
-  // What the framebuffer currently shows; compared by tryPartialSelectionRedraw() and refreshed
-  // after every render. valid=false whenever the frame may not match this state anymore (data
+  // What the framebuffer shows, or what the running full render is drawing; compared by
+  // tryPartialSelectionRedraw(). valid=false whenever the frame may not match this state anymore (data
   // reloads, sub-activity overlays like the delete confirmation).
   struct RenderedState {
     bool valid = false;
@@ -221,11 +220,12 @@ class CoverLibraryActivity final : public Activity, public TabRing::Host {
     int scrollRow = -1;
     int shelfContentIndex = -1;
     int shelfScrollRow = -1;
+    bool shelfHeaderFocus = false;
     int tabFocus = -1;
   };
   RenderedState lastRendered;
-  // The one place that snapshots what the frame on screen shows. Both render paths call it, so a
-  // new piece of view state cannot be added to the renderer and forgotten here.
+  // Called before a full render draws. The renderers take the selection and focus from here, because
+  // loop() can change the live ones while they draw, and store the scroll they settle on.
   void rememberRendered() {
     lastRendered.valid = true;
     lastRendered.openShelf = openShelfIndex;
@@ -234,6 +234,7 @@ class CoverLibraryActivity final : public Activity, public TabRing::Host {
     lastRendered.scrollRow = scrollRow;
     lastRendered.shelfContentIndex = shelfContentIndex;
     lastRendered.shelfScrollRow = shelfScrollRow;
+    lastRendered.shelfHeaderFocus = shelfHeaderFocus;
     lastRendered.tabFocus = tabFocus;
   }
 
@@ -244,6 +245,7 @@ class CoverLibraryActivity final : public Activity, public TabRing::Host {
   struct LibraryScanState {
     bool active = false;
     bool walkDone = false;
+    bool cutShort = false;  // a folder listing ended early (low heap): the walk did not see every book
     std::vector<std::string> dirStack;
     HalFile activeDir;
     std::string activeDirPath;
@@ -301,6 +303,9 @@ class CoverLibraryActivity final : public Activity, public TabRing::Host {
   const LibraryIndexEntry* findIndexEntry(uint32_t pathHash) const;
   void recordIndexEntry(const std::string& path, uint32_t fileSize, uint32_t modifiedStamp, int thumbHeight,
                         bool hasThumb, bool coverKnownAbsent = false);
+  // A title or author beyond the built-in CJK subset (Chinese, a rare kanji) needs a font from the card for the grid
+  // and shelf labels. Call with the RenderLock held whenever the list has changed.
+  void loadTitleFont();
   void prewarmBookText();
   void startLibraryScan();
   bool stepLibraryScan();  // one slice; returns true when the whole pass is done
@@ -319,12 +324,39 @@ class CoverLibraryActivity final : public Activity, public TabRing::Host {
   void markAllProgressPending();
   void warmOnePendingProgress();
 
+  // Steps of loop(). A bool step returns true when it ends the tick. Some checks consume their
+  // event, so keep the call order.
+  // The header title, the Files button and the bottom tab bar. Also drops the Confirm release of
+  // the press that opened the Library.
+  bool handleHeaderAndBarInput();
+  // After a long press, ignores input until Confirm is up, so its release does not open the book.
+  bool swallowLongPressRelease();
+  // Input of an open shelf or series, after the header and the bar.
+  void handleDetailInput();
+  bool handleDetailTouch();
+  bool handleDetailConfirm();
+  void moveDetailCursor();
+  // The books grid. A series stack opens on the Confirm press, a book on the release.
+  bool handleStackConfirm();
+  bool handleBookConfirm();
+  bool handleGridSwipe();
+  // A long press, and the first contact of a finger.
+  bool handleGridTouchDown();
+  bool handleGridBack();
+  bool handleGridTap();
+  void moveGridCursor();
+  // One slice of the card scan, or one pending progress percentage.
+  void runBackgroundWork();
+  // Books grid item under a screen point, or -1.
+  int bookGridIndexAt(int x, int y) const;
+
   // Long-press on a book opens its reading stats.
   void showBookActions(const std::string& path, const std::string& title, int progressPercent);
 
  public:
   explicit CoverLibraryActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, const int initialTab = 0)
       : Activity("RecentBooks", renderer, mappedInput), requestedTab(initialTab) {}
+  ScreenKind kind() const override { return ScreenKind::Library; }
   void onEnter() override;
   void onExit() override;
   void loop() override;

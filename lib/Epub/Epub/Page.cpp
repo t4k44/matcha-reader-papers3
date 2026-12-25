@@ -5,10 +5,12 @@
 #include <Memory.h>
 #include <Serialization.h>
 
+#include <cstddef>
 #include <cstdlib>
 #include <new>
 
 #include "FootnoteHrefIo.h"
+#include "PageReadHeap.h"
 #include "css/CssStyle.h"
 
 namespace {
@@ -50,6 +52,12 @@ void renderFilteredPageElements(const std::vector<std::unique_ptr<PageElement>>&
   }
 }
 
+// readPod() leaves zero after a failed read, which would pass for a real value.
+std::nullptr_t readFailed(const char* what) {
+  LOG_ERR("PGE", "Failed to read %s", what);
+  return nullptr;
+}
+
 }  // namespace
 
 void PageLine::render(GfxRenderer& renderer, const int fontId, const int xOffset, const int yOffset) {
@@ -64,13 +72,12 @@ bool PageLine::serialize(HalFile& file) {
   return block->serialize(file);
 }
 
-std::unique_ptr<PageLine> PageLine::deserialize(HalFile& file) {
+std::unique_ptr<PageLine> PageLine::deserialize(HalFile& file, bool* const lowMemory) {
   int16_t xPos;
   int16_t yPos;
-  serialization::readPod(file, xPos);
-  serialization::readPod(file, yPos);
+  if (!serialization::readPods(file, xPos, yPos)) return readFailed("line");
 
-  auto tb = TextBlock::deserialize(file);
+  auto tb = TextBlock::deserialize(file, lowMemory);
   if (!tb) {
     LOG_ERR("PGE", "Deserialization failed: null TextBlock");
     return nullptr;
@@ -79,6 +86,7 @@ std::unique_ptr<PageLine> PageLine::deserialize(HalFile& file) {
   auto line = makeUniqueNoThrow<PageLine>(std::move(tb), xPos, yPos);
   if (!line) {
     LOG_ERR("PGE", "Deserialization failed: could not allocate PageLine");
+    if (lowMemory) *lowMemory = true;
     return nullptr;
   }
   return line;
@@ -89,10 +97,6 @@ void PageImage::render(GfxRenderer& renderer, const int fontId, const int xOffse
   imageBlock->render(renderer, xPos + xOffset, yPos + yOffset);
 }
 
-void PageImage::renderPlaceholder(GfxRenderer& renderer, const int xOffset, const int yOffset) const {
-  imageBlock->renderPlaceholder(renderer, xPos + xOffset, yPos + yOffset);
-}
-
 bool PageImage::serialize(HalFile& file) {
   serialization::writePod(file, xPos);
   serialization::writePod(file, yPos);
@@ -101,13 +105,12 @@ bool PageImage::serialize(HalFile& file) {
   return imageBlock->serialize(file);
 }
 
-std::unique_ptr<PageImage> PageImage::deserialize(HalFile& file) {
+std::unique_ptr<PageImage> PageImage::deserialize(HalFile& file, bool* const lowMemory) {
   int16_t xPos;
   int16_t yPos;
-  serialization::readPod(file, xPos);
-  serialization::readPod(file, yPos);
+  if (!serialization::readPods(file, xPos, yPos)) return readFailed("image");
 
-  auto ib = ImageBlock::deserialize(file);
+  auto ib = ImageBlock::deserialize(file, lowMemory);
   if (!ib) {
     LOG_ERR("PGE", "Deserialization failed: null ImageBlock");
     return nullptr;
@@ -115,6 +118,7 @@ std::unique_ptr<PageImage> PageImage::deserialize(HalFile& file) {
   auto image = makeUniqueNoThrow<PageImage>(std::move(ib), xPos, yPos);
   if (!image) {
     LOG_ERR("PGE", "Deserialization failed: could not allocate PageImage");
+    if (lowMemory) *lowMemory = true;
     return nullptr;
   }
   return image;
@@ -192,19 +196,15 @@ bool PageBox::serialize(HalFile& file) {
   return true;
 }
 
-std::unique_ptr<PageBox> PageBox::deserialize(HalFile& file) {
+std::unique_ptr<PageBox> PageBox::deserialize(HalFile& file, bool* const lowMemory) {
   int16_t xPos = 0;
   int16_t yPos = 0;
   int16_t width = 0;
   int16_t height = 0;
   uint8_t sides[4] = {};
   uint8_t fill = FILL_NONE;
-  serialization::readPod(file, xPos);
-  serialization::readPod(file, yPos);
-  serialization::readPod(file, width);
-  serialization::readPod(file, height);
-  for (uint8_t& side : sides) serialization::readPod(file, side);
-  serialization::readPod(file, fill);
+  if (!serialization::readPods(file, xPos, yPos, width, height, sides[0], sides[1], sides[2], sides[3], fill))
+    return readFailed("box");
   if (fill > FILL_LIGHT_GRAY) fill = FILL_NONE;
   if (width <= 0 || height <= 0) {
     LOG_ERR("PGE", "Deserialization failed: invalid box metadata (w=%d h=%d)", width, height);
@@ -216,6 +216,7 @@ std::unique_ptr<PageBox> PageBox::deserialize(HalFile& file) {
   auto box = std::unique_ptr<PageBox>(new (std::nothrow) PageBox(width, height, sides, xPos, yPos));
   if (!box) {
     LOG_ERR("PGE", "OOM: PageBox");
+    if (lowMemory) *lowMemory = true;
     return nullptr;
   }
   box->fill = fill;
@@ -230,15 +231,12 @@ bool PageHorizontalRule::serialize(HalFile& file) {
   return true;
 }
 
-std::unique_ptr<PageHorizontalRule> PageHorizontalRule::deserialize(HalFile& file) {
+std::unique_ptr<PageHorizontalRule> PageHorizontalRule::deserialize(HalFile& file, bool* const lowMemory) {
   int16_t xPos = 0;
   int16_t yPos = 0;
   uint16_t width = 0;
   uint8_t thickness = 0;
-  serialization::readPod(file, xPos);
-  serialization::readPod(file, yPos);
-  serialization::readPod(file, width);
-  serialization::readPod(file, thickness);
+  if (!serialization::readPods(file, xPos, yPos, width, thickness)) return readFailed("rule");
 
   if (width == 0 || thickness == 0) {
     LOG_ERR("PGE", "Deserialization failed: invalid horizontal rule metadata (width=%u thickness=%u)", width,
@@ -249,6 +247,7 @@ std::unique_ptr<PageHorizontalRule> PageHorizontalRule::deserialize(HalFile& fil
   auto rule = makeUniqueNoThrow<PageHorizontalRule>(width, thickness, xPos, yPos);
   if (!rule) {
     LOG_ERR("PGE", "Deserialization failed: could not allocate PageHorizontalRule");
+    if (lowMemory) *lowMemory = true;
     return nullptr;
   }
   return rule;
@@ -266,20 +265,31 @@ void Page::render(GfxRenderer& renderer, const int fontId, const int xOffset, co
   }
 }
 
+void Page::renderGuidelines(const GfxRenderer& renderer, const int fontId, const int xOffset, const int yOffset,
+                            const int bodyWidth, const bool skipRuby) const {
+  // The lines beside a drop cap start where its first line's words do, so their rules stay clear of the letter.
+  int dropCapIndent = 0;
+  for (const auto& element : elements) {
+    if (element->getTag() != TAG_PageLine) continue;
+    const TextBlock& line = *static_cast<const PageLine&>(*element).getBlock();
+    const int firstWordX = line.wordCount() > 0 ? line.wordXpos(0) : 0;
+    if (line.getDropCap().present()) {
+      // In right-to-left text the letter stands on the right.
+      dropCapIndent = line.getBlockStyle().isRtl ? 0 : firstWordX;
+    } else if (firstWordX < dropCapIndent || line.startsParagraph()) {
+      dropCapIndent = 0;
+    }
+    const int offset = line.guidelineOffset(renderer, fontId, skipRuby);
+    if (offset == 0) continue;
+    const int left = element->xPos + dropCapIndent;
+    const int width = bodyWidth - left - line.getBlockStyle().rightInset();
+    renderer.fillRect(xOffset + left, yOffset + element->yPos + offset, width, 1, true);
+  }
+}
+
 void Page::renderImages(GfxRenderer& renderer, const int fontId, const int xOffset, const int yOffset) const {
   renderFilteredPageElements(elements, renderer, fontId, xOffset, yOffset,
                              [](const PageElement& element) { return element.getTag() == TAG_PageImage; });
-}
-
-void Page::renderWithImagePlaceholders(GfxRenderer& renderer, const int fontId, const int xOffset,
-                                       const int yOffset) const {
-  for (const auto& element : elements) {
-    if (element->getTag() == TAG_PageImage) {
-      static_cast<const PageImage&>(*element).renderPlaceholder(renderer, xOffset, yOffset);
-    } else {
-      element->render(renderer, fontId, xOffset, yOffset);
-    }
-  }
 }
 
 bool Page::serialize(HalFile& file) const {
@@ -323,15 +333,16 @@ bool Page::serialize(HalFile& file) const {
   return true;
 }
 
-std::unique_ptr<Page> Page::deserialize(HalFile& file) {
+std::unique_ptr<Page> Page::deserialize(HalFile& file, bool* const lowMemory) {
   auto page = makeUniqueNoThrow<Page>();
   if (!page) {
     LOG_ERR("PGE", "Deserialization failed: could not allocate Page");
+    if (lowMemory) *lowMemory = true;
     return nullptr;
   }
 
   uint16_t count;
-  serialization::readPod(file, count);
+  if (!serialization::readPod(file, count)) return readFailed("element count");
 
   // Reserve up front so a page load costs one allocation for the element vector
   // instead of a grow-copy-free cycle every doubling. `count` is untrusted (it
@@ -341,32 +352,39 @@ std::unique_ptr<Page> Page::deserialize(HalFile& file) {
   // firmware builds with -fno-exceptions). Under-reserving is harmless -- the
   // push_back path below still grows normally.
   static constexpr uint16_t RESERVE_CAP = 256;
-  page->elements.reserve(std::min(count, RESERVE_CAP));
+  const size_t reserved = std::min(count, RESERVE_CAP);
+  constexpr size_t ELEMENT_BYTES = sizeof(std::unique_ptr<PageElement>);
+  if (reserved > 0 && !pageReadFits(reserved * ELEMENT_BYTES, lowMemory)) return nullptr;
+  page->elements.reserve(reserved);
 
   for (uint16_t i = 0; i < count; i++) {
+    if (i == page->elements.capacity()) {
+      if (!pageReadFits(2 * i * ELEMENT_BYTES, lowMemory)) return nullptr;
+      page->elements.reserve(2 * i);
+    }
     uint8_t tag;
-    serialization::readPod(file, tag);
+    if (!serialization::readPod(file, tag)) return readFailed("element tag");
 
     if (tag == TAG_PageLine) {
-      auto pl = PageLine::deserialize(file);
+      auto pl = PageLine::deserialize(file, lowMemory);
       if (!pl) {
         return nullptr;
       }
       page->elements.push_back(std::move(pl));
     } else if (tag == TAG_PageImage) {
-      auto pi = PageImage::deserialize(file);
+      auto pi = PageImage::deserialize(file, lowMemory);
       if (!pi) {
         return nullptr;
       }
       page->elements.push_back(std::move(pi));
     } else if (tag == TAG_PageHorizontalRule) {
-      auto rule = PageHorizontalRule::deserialize(file);
+      auto rule = PageHorizontalRule::deserialize(file, lowMemory);
       if (!rule) {
         return nullptr;
       }
       page->elements.push_back(std::move(rule));
     } else if (tag == TAG_PageBox) {
-      auto box = PageBox::deserialize(file);
+      auto box = PageBox::deserialize(file, lowMemory);
       if (!box) {
         return nullptr;
       }
@@ -379,13 +397,15 @@ std::unique_ptr<Page> Page::deserialize(HalFile& file) {
 
   // Deserialize footnotes
   uint16_t fnCount;
-  serialization::readPod(file, fnCount);
+  if (!serialization::readPod(file, fnCount)) return readFailed("footnote count");
   if (fnCount > MAX_FOOTNOTES_PER_PAGE) {
     LOG_ERR("PGE", "Invalid footnote count %u", fnCount);
     return nullptr;
   }
+  if (fnCount > 0 && !pageReadFits(fnCount * sizeof(FootnoteEntry), lowMemory)) return nullptr;
   page->footnotes.resize(fnCount);
   for (uint16_t i = 0; i < fnCount; i++) {
+    if (!pageReadFits(FOOTNOTE_HREF_LEN, lowMemory)) return nullptr;
     auto& entry = page->footnotes[i];
     if (file.read(entry.number, sizeof(entry.number)) != sizeof(entry.number) || !readFootnoteHref(file, entry.href)) {
       LOG_ERR("PGE", "Failed to read footnote %u", i);
@@ -395,16 +415,12 @@ std::unique_ptr<Page> Page::deserialize(HalFile& file) {
   }
 
   uint16_t linkCount;
-  // readPod zeroes on a short read, so an unchecked result would turn a file truncated
-  // at this field into a valid page carrying no links at all.
-  if (!serialization::readPod(file, linkCount)) {
-    LOG_ERR("PGE", "Failed to read link count");
-    return nullptr;
-  }
+  if (!serialization::readPod(file, linkCount)) return readFailed("link count");
   if (linkCount > MAX_LINKS_PER_PAGE) {
     LOG_ERR("PGE", "Invalid link count %u", linkCount);
     return nullptr;
   }
+  if (linkCount > 0 && !pageReadFits(linkCount * sizeof(PageLink), lowMemory)) return nullptr;
   page->links.resize(linkCount);
   for (uint16_t i = 0; i < linkCount; i++) {
     auto& link = page->links[i];
@@ -413,10 +429,7 @@ std::unique_ptr<Page> Page::deserialize(HalFile& file) {
       return nullptr;
     }
     link.href[sizeof(link.href) - 1] = '\0';
-    serialization::readPod(file, link.x);
-    serialization::readPod(file, link.y);
-    serialization::readPod(file, link.width);
-    serialization::readPod(file, link.height);
+    if (!serialization::readPods(file, link.x, link.y, link.width, link.height)) return readFailed("link");
     if (link.href[0] == '\0' || link.width <= 0 || link.height <= 0) {
       LOG_ERR("PGE", "Invalid link geometry %u", i);
       return nullptr;

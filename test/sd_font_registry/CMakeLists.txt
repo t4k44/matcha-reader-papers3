@@ -9,6 +9,8 @@ target_include_directories(SdFontRegistryTest PRIVATE
   ${REPO_ROOT}/lib/EpdFont
   ${REPO_ROOT}/lib/Memory
   ${REPO_ROOT}/test/library_builder/stubs
+  ${REPO_ROOT}/test/common/logging
+  ${REPO_ROOT}/lib/FsHelpers
 )
 target_link_libraries(SdFontRegistryTest PRIVATE crosspoint_test_common GTest::gtest_main)
 gtest_discover_tests(SdFontRegistryTest)
@@ -24,6 +26,8 @@ target_include_directories(VectorFontRegistryTest PRIVATE
   ${REPO_ROOT}/lib/EpdFont
   ${REPO_ROOT}/lib/Memory
   ${REPO_ROOT}/test/library_builder/stubs
+  ${REPO_ROOT}/test/common/logging
+  ${REPO_ROOT}/lib/FsHelpers
 )
 target_link_libraries(VectorFontRegistryTest PRIVATE crosspoint_test_common GTest::gtest_main)
 gtest_discover_tests(VectorFontRegistryTest)

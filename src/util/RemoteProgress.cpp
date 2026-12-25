@@ -8,6 +8,7 @@
 #include <Logging.h>
 #include <MD5Builder.h>
 #include <SdSystemDir.h>
+#include <StagedFile.h>
 
 #include <algorithm>
 #include <cstring>
@@ -20,6 +21,10 @@ constexpr size_t HEADER_BYTES = 1 + 4 + 8 + 2;
 constexpr size_t ENTRY_BYTES = sizeof(uint32_t) + 1;
 
 std::string indexPath() { return sdsystem::path("remote_progress.idx"); }
+// Version, account key, many-changed flag, walks cut short, count, then the keys.
+std::string changesPath() { return sdsystem::path("remote_progress.chg"); }
+constexpr uint8_t CHANGES_VERSION = 1;
+constexpr size_t CHANGES_HEADER_BYTES = 1 + 4 + 1 + 1 + 2;
 
 bool fits(const size_t count) {
   return HalMemory::getDefaultHeap().largestBlockBytes >= count * sizeof(uint32_t) + 1024;
@@ -31,6 +36,8 @@ void recoverIndexOnce() {
   static bool tried = false;
   if (tried) return;
   tried = true;
+  // An index that is there is newer than its backup.
+  if (Storage.exists(indexPath().c_str())) return;
   if (!Storage.recoverWrittenFile(indexPath().c_str())) LOG_ERR("RPROG", "Could not restore the saved index");
 }
 
@@ -82,23 +89,18 @@ bool readIndex(uint32_t& account, uint64_t& cursor, std::vector<uint32_t>& keys,
 // Through a temp file, so an interrupted write leaves the old index whole.
 bool writeIndex(const uint32_t account, const uint64_t cursor, const std::vector<uint32_t>& keys,
                 const std::vector<uint8_t>& percents) {
-  const std::string path = indexPath();
-  const std::string tmp = path + ".tmp";
-  {
-    HalFile f;
-    if (!Storage.openFileForWrite("RPROG", tmp, f)) return false;
-    const auto count = static_cast<uint16_t>(keys.size());
-    if (f.write(&VERSION, 1) != 1 || f.write(reinterpret_cast<const uint8_t*>(&account), 4) != 4 ||
-        f.write(reinterpret_cast<const uint8_t*>(&cursor), 8) != 8 ||
-        f.write(reinterpret_cast<const uint8_t*>(&count), 2) != 2 ||
-        (count && (f.write(reinterpret_cast<const uint8_t*>(keys.data()), count * sizeof(uint32_t)) !=
-                       count * sizeof(uint32_t) ||
-                   f.write(percents.data(), count) != count))) {
-      LOG_ERR("RPROG", "Progress index not written");
-      return false;
-    }
-  }
-  return Storage.replaceFile(tmp.c_str(), path.c_str());
+  StagedFile f;
+  if (!f.open("RPROG", indexPath(), indexPath() + ".tmp")) return false;
+  const auto count = static_cast<uint16_t>(keys.size());
+  f.put(&VERSION, 1);
+  f.put(&account, 4);
+  f.put(&cursor, 8);
+  f.put(&count, 2);
+  f.put(keys.data(), count * sizeof(uint32_t));
+  f.put(percents.data(), count);
+  if (f.commit()) return true;
+  LOG_ERR("RPROG", "Progress index not written");
+  return false;
 }
 
 uint32_t keyOfMd5(const std::string& hash) { return keyOf(hash.data(), hash.size()); }
@@ -279,7 +281,104 @@ bool Feed::begin(const uint32_t accountKey) {
     keys.reserve(1024);
     percents.reserve(1024);
   }
+  loadKeptChanges();
   return true;
+}
+
+void Feed::loadKeptChanges() {
+  const std::string path = changesPath();
+  // A power cut during a save can leave only the previous changes. If they cannot be put back now, the
+  // failed read below makes every book count as changed.
+  if (!Storage.exists(path.c_str()) && !Storage.exists((path + ".bak").c_str())) return;
+  keptOnCard = true;
+  HalFile f;
+  uint8_t head[CHANGES_HEADER_BYTES] = {};
+  const bool headRead =
+      StagedFile::openForRead("RPROG", path, f) && f.read(head, sizeof(head)) == static_cast<int>(sizeof(head));
+  uint32_t keptAccount;
+  uint16_t count;
+  memcpy(&keptAccount, head + 1, sizeof(keptAccount));
+  memcpy(&count, head + 7, sizeof(count));
+  const bool valid = headRead && head[0] == CHANGES_VERSION && count <= MAX_CHANGED &&
+                     f.size() == CHANGES_HEADER_BYTES + count * sizeof(uint32_t);
+  if (valid && keptAccount != account) return;  // another account's books
+  if (valid) cutWalks = head[6];
+  if (valid && head[5] != 0) {
+    manyChanged = keptMany = true;
+    return;
+  }
+  if (valid && fits(MAX_CHANGED)) {
+    changedKeys.reserve(MAX_CHANGED);
+    changedKeys.resize(count);
+    if (!count || f.read(reinterpret_cast<uint8_t*>(changedKeys.data()), count * sizeof(uint32_t)) ==
+                      static_cast<int>(count * sizeof(uint32_t))) {
+      keptCount = count;
+      return;
+    }
+    changedKeys.clear();
+  }
+  // Damaged, or not readable now (card error, low heap): every book counts as changed until a walk sees
+  // the whole card. That costs fetches, bounded per sync, and no memory.
+  LOG_ERR("RPROG", "Kept changes not read; every book counts as changed");
+  manyChanged = true;
+}
+
+bool Feed::writeKeptChanges() {
+  StagedFile f;
+  if (!f.open("RPROG", changesPath(), changesPath() + ".tmp")) return false;
+  uint8_t head[CHANGES_HEADER_BYTES];
+  const auto count = static_cast<uint16_t>(manyChanged ? 0 : changedKeys.size());
+  head[0] = CHANGES_VERSION;
+  memcpy(head + 1, &account, sizeof(account));
+  head[5] = manyChanged ? 1 : 0;
+  head[6] = cutWalks;
+  memcpy(head + 7, &count, sizeof(count));
+  f.put(head, sizeof(head));
+  f.put(changedKeys.data(), count * sizeof(uint32_t));
+  if (!f.commit()) {
+    LOG_ERR("RPROG", "Changed books not kept");
+    return false;
+  }
+  keptOnCard = true;
+  keptCount = changedKeys.size();
+  keptMany = manyChanged;
+  return true;
+}
+
+bool Feed::keepChanges() {
+  if (changedKeys.size() == keptCount && manyChanged == keptMany) return true;  // the card has them
+  return writeKeptChanges();
+}
+
+void Feed::walkEnded(const bool sawWholeCard) {
+  if (sawWholeCard) {
+    dropKeptChanges();
+  } else {
+    keepAfterCutWalk();
+  }
+}
+
+void Feed::dropKeptChanges() {
+  if (keptOnCard) {
+    // The backup first: alone it would be read as the kept changes.
+    for (const std::string& path : {changesPath() + ".bak", changesPath()}) {
+      if (Storage.exists(path.c_str())) Storage.remove(path.c_str());
+    }
+  }
+  keptOnCard = false;
+  keptCount = 0;
+  keptMany = false;
+  cutWalks = 0;
+}
+
+void Feed::keepAfterCutWalk() {
+  if (!keptOnCard && changedKeys.empty() && !manyChanged) return;  // nothing changed to see again
+  if (++cutWalks >= MAX_CUT_WALKS) {
+    LOG_ERR("RPROG", "Walk of the card cut short %u times; kept changes dropped", cutWalks);
+    dropKeptChanges();
+    return;
+  }
+  writeKeptChanges();
 }
 
 int Feed::percent(const std::string& path) const {
@@ -305,10 +404,13 @@ bool Feed::changed(const std::string& path) const {
 bool Feed::set(const uint32_t key, const uint8_t percent) {
   if (!manyChanged) {
     if (changedKeys.capacity() == 0 && fits(MAX_CHANGED)) changedKeys.reserve(MAX_CHANGED);
-    if (changedKeys.size() < changedKeys.capacity()) {
-      changedKeys.push_back(key);
-    } else {
-      manyChanged = true;
+    // Once per book: a later page or a kept change may name it again.
+    if (std::find(changedKeys.begin(), changedKeys.end(), key) == changedKeys.end()) {
+      if (changedKeys.size() < changedKeys.capacity()) {
+        changedKeys.push_back(key);
+      } else {
+        manyChanged = true;
+      }
     }
   }
   const auto pos = std::lower_bound(keys.begin(), keys.end(), key) - keys.begin();

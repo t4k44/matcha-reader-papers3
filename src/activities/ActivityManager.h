@@ -14,6 +14,7 @@
 #include "GfxRenderer.h"
 #include "MappedInputManager.h"
 #include "settings/SettingsSection.h"
+#include "util/EdgeLightSlide.h"
 #include "util/ScreenshotInfo.h"
 
 class Activity;  // forward declaration
@@ -48,13 +49,14 @@ enum class HomeMenuItem {
  * - onActivityResult is implemented via a callback instead of a separate method, for simplicity
  */
 class ActivityManager {
-  friend class RenderLock;
-
  protected:
   GfxRenderer& renderer;
   MappedInputManager& mappedInput;
   std::vector<std::unique_ptr<Activity>> stackActivities;
   std::unique_ptr<Activity> currentActivity;
+#if FREEINK_CAP_TOUCH && FREEINK_CAP_FRONTLIGHT
+  EdgeLightSlide edgeLightSlide;
+#endif
 
   void exitActivity(const RenderLock& lock);
 
@@ -80,10 +82,6 @@ class ActivityManager {
   // Note: only one waiting task is supported at a time
   TaskHandle_t waitingTaskHandle = nullptr;
 
-  // Mutex to protect rendering operations from race conditions
-  // Must only be used via RenderLock
-  SemaphoreHandle_t renderingMutex = nullptr;
-
   // Whether to trigger a render after the current loop()
   // This variable must only be set by the main loop, to avoid race conditions
   std::atomic<bool> requestedUpdate{false};
@@ -95,13 +93,20 @@ class ActivityManager {
   uint32_t screenVisit = 0;
   // Remote input waiting for the drawing to end, for the screen visit it came in: net page turns
   // (+ forward), the latest click, and a long-press shortcut.
-  enum class QueuedShortcut : uint8_t { None, ReaderMenu, SaveQuote };
   int8_t queuedRemoteTurns = 0;
   RemoteButton queuedRemoteClick = RemoteButton::None;
-  QueuedShortcut queuedRemoteShortcut = QueuedShortcut::None;
+  RemoteShortcut queuedRemoteShortcut = RemoteShortcut::None;
+  // Turns pressed before a waiting bookmark: replayed first, so it marks the page they lead to.
+  int8_t queuedTurnsBeforeBookmark = 0;
+  bool queuedRemoteSync = false;
+  bool radioStoppedForSync = false;
   uint32_t queuedRemoteTurnVisit = 0;
   unsigned long queuedRemoteTurnAtMs = 0;
   void noteQueuedRemoteInput();
+  // A bookmark still waits for its page: later presses queue behind it, also once the drawing is done.
+  bool remoteBookmarkWaiting() const {
+    return queuedRemoteTurnVisit == screenVisit && queuedRemoteShortcut == RemoteShortcut::Bookmark;
+  }
   // The screen visit whose frame the render task painted last.
   std::atomic<uint32_t> paintedVisit{0};
 
@@ -151,9 +156,6 @@ class ActivityManager {
   bool preventAutoSleep() const;
   bool requiresExclusiveStorageLoop() const;
   bool isReaderActivity() const;
-  // Bluetooth page turner (lib/BlePageTurner): the book in front, whether it has painted a page, and
-  // a page or chapter turn from a remote. False when no book in front took the turn.
-  bool isForegroundReader() const;
   // The book in front as a ReaderActivity, or null (also for screens that only act like a reader).
   ReaderActivity* foregroundReader() const;
   bool isRemoteReaderContext() const;
@@ -163,12 +165,17 @@ class ActivityManager {
   // Home or a book is the only screen: nothing underneath has exit work (such as a reboot) pending.
   bool isOnlyHomeOrReader() const;
   uint32_t visit() const { return screenVisit; }
+  // Home is what the current screen change leads to. For onExit(): a restart that ends a Wi-Fi
+  // session then goes there too, not to the screen it was opened from.
+  bool isGoingHome() const;
+  // A page or chapter turn from a remote. False when no book in front took the turn.
   bool remoteTurn(bool forward, bool chapter);
   // Replays what a remote sent while a page was still drawing: a click, a shortcut, or page turns.
   // Call every loop; true when something acted.
   bool applyQueuedRemoteInput();
-  // A remote button mapped to the reader menu (true) or to a new clipping (false).
-  bool remoteShortcut(bool readerMenu);
+  bool remoteShortcut(RemoteShortcut shortcut);
+  // Always queued: it runs after the presses before it, and once the radio has given its heap back.
+  bool remoteSync();
   bool handleForcedRefresh();
   // Applies the front screen's wantsGlyphSlab(). The render task does before each render; a screen
   // that draws outside it (the reader's panels) calls it itself.

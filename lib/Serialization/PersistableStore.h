@@ -49,9 +49,18 @@ class PersistableStoreBase {
   // Serializes doc and writes it to path (ensures /.crosspoint exists). Logs on failure.
   static bool writeDocToFile(const char* path, const JsonDocument& doc);
 
-  // Reads path and parses it into doc. Returns false silently when the file
-  // does not exist (expected on first boot); logs on read/parse failure.
-  static bool readDocFromFile(const char* path, JsonDocument& doc);
+  // Reads path and parses it into doc. Returns false when the file does not exist (expected on first
+  // boot); logs on read/parse failure.
+  static bool readDocFromFile(const char* path, JsonDocument& doc) { return readDoc(path, doc) == ReadResult::Ok; }
+
+  // Missing: no file (nor the copy a stopped save left), on a card that reads the folder above it.
+  // Unreadable: it may read later (low heap, card error). Damaged: it never will (empty, too large or
+  // not JSON).
+  enum class ReadResult : uint8_t { Ok, Missing, Unreadable, Damaged };
+  static ReadResult readDoc(const char* path, JsonDocument& doc);
+  // The largest file readDoc() can read: SDCardManager::readFile() returns nothing for a larger one.
+  // test/test_read_file_limit.py checks it against the SDK.
+  static constexpr size_t READ_FILE_MAX_BYTES = 50000;
 
  protected:
   /**

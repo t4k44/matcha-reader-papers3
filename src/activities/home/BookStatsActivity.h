@@ -3,6 +3,7 @@
 
 #include "BookStats.h"
 #include "activities/Activity.h"
+#include "components/StatsWidgets.h"
 #include "util/ButtonNavigator.h"
 
 // One book's stats, opened by long-pressing it in the Library or on the Home cover grid.
@@ -13,12 +14,22 @@ class BookStatsActivity final : public Activity {
   std::string bookTitle;
   // Held for the activity's life: a few hundred bytes, and re-reading it would hit SD per frame.
   BookStats stats;
+  bool historyUnreadable = false;  // a card error; the history can still be on the card
   // Swallows the release that ends a long Back press, so going home does not also finish().
   bool backLongPressFired = false;
   int scrollOffset = 0;
   int maxScrollOffset = 0;
   uint16_t calYear = 0;
   uint8_t calMonth = 1;
+  // Calendar tap targets and the top of the scrolled area, from the last render.
+  StatsWidgets::MonthNav monthNav{};
+  int tapTop = 0;
+  // Day of calMonth whose reading time the calendar shows; 0 for none.
+  uint8_t selectedDay = 0;
+
+  // Month chevrons and days. True when the tap was used.
+  bool handleCalendarTap();
+  void stepMonth(int delta);
 
  public:
   BookStatsActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, std::string path, std::string title)

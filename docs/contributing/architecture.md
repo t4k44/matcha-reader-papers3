@@ -24,7 +24,16 @@ graph TD
 
 ## Runtime lifecycle
 
-Primary entry point is `src/main.cpp`.
+Primary entry point is `src/main.cpp`: it defines the global objects, `setup()` and `loop()`. Their larger parts have
+their own files in `src/`:
+
+- `FontSetup.cpp`: the built-in font objects and their registration
+- `FirstScreen.cpp`: which screen opens after a boot, a wake or a silent restart
+- `SilentRestart.cpp`: restarts that free the heap and return to a given screen
+- `DeepSleep.cpp`: everything between the sleep request and deep sleep
+- `DeviceShortcuts.cpp`: button combinations and shortcuts that work on any screen
+- `PageTurnerHost.cpp`: the firmware side of the Bluetooth page turner
+- `SerialCommands.cpp`: `CMD:` lines from the serial port, for tests and debugging
 
 ```mermaid
 flowchart TD
@@ -48,7 +57,7 @@ In each loop iteration, the firmware updates input, runs the active activity, ha
 ## Activity model
 
 Activities are screen-level controllers deriving from `src/activities/Activity.h`.
-Some flows use `src/activities/ActivityWithSubactivity.h` to host nested activities.
+`ActivityManager` keeps a stack of them: `startActivityForResult()` opens one screen over another and hands back its result.
 
 - `onEnter()` and `onExit()` manage setup/teardown
 - `loop()` handles per-frame behavior
@@ -148,13 +157,18 @@ Typical persisted areas on SD:
     css_rules.cache
     progress.bin
     cover.bmp
+    html/*.html
     sections/*.bin
+    vsections/*.bin
+    sections/*.bin.deg, vsections/*.bin.deg (chapter saved on low memory)
+    sections/*.bin.old, vsections/*.bin.old (old pages, kept while the chapter is laid out again)
     img_* cache files
   settings.json
   state.json
 ```
 
-`sections/*.bin` contains rendered pages plus anchor, paragraph, list-item, and
+`html/*.html` is the unpacked chapter HTML, shared by horizontal (`sections/`) and vertical (`vsections/`)
+builds. `sections/*.bin` contains rendered pages plus anchor, paragraph, list-item, and
 page-start visible-text-offset lookup tables. The offset table makes reading
 positions content-based: KOReader XPaths resolve to an exact chapter offset,
 and the current layout derives the corresponding page. For binary cache
